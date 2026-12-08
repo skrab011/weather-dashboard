@@ -14,6 +14,7 @@
     "vite": "^8.0.0"
   },
   "dependencies": {
+    "@google/genai": "^3.8.0",
     "@vercel/blob": "^2.4.0",
     "chart.js": "^4.5.1"
   }

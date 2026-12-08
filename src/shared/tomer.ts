@@ -10,6 +10,7 @@ import type { SourceResult, TomerVideo } from "./types";
 interface TomerApiResponse {
   title:       string | null;
   description: string | null;
+  summary?:    string | null;
   publishedAt: string | null;
   error:       string | null;
   fetchedAt:   string;
@@ -49,6 +50,7 @@ export async function fetchTomer(
   const data: TomerVideo = {
     title:       json.title,
     description: json.description,
+    summary:     json.summary ?? null,
     publishedAt: json.publishedAt ?? json.fetchedAt,
   };
 

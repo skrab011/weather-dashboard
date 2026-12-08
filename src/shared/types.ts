@@ -254,25 +254,28 @@ export interface CurrentWind {
   directionDeg: number;  // meteorological degrees — direction the wind is FROM
 }
 
+// Which view the Mountain Weather Update card shows when a Gemini video
+// summary is available ("summary" = Gemini's Colorado video digest;
+// "description" = Chris Tomer's raw posted YouTube description).
+export type TomerView = "summary" | "description";
+
 // ---------------------------------------------------------------------------
-// Chris Tomer types — YouTube description pull
-//
-// We display only the description text from his latest "Mountain Weather
-// Update" video. No embed, no link, no AI summary — just the text he posts.
+// Chris Tomer types — YouTube metadata + Gemini video summary
 // ---------------------------------------------------------------------------
 
 export interface TomerVideo {
-  title:       string; // full video title, shown in muted text above the description
-  description: string; // the posted description text — this is the main content
-  publishedAt: string; // ISO 8601 — shown in the card footer for freshness
+  title:       string;        // full video title, shown in muted text above the body
+  description: string;        // the posted YouTube description text
+  summary:     string | null; // Gemini's Colorado-focused video summary (null on fallback)
+  publishedAt: string;        // ISO 8601 — shown in the card footer for freshness
 }
 
 // ---------------------------------------------------------------------------
-// Consensus brief — AI-generated summary of NWS + CAIC forecasts.
-// Generated on a schedule server-side; cached in Vercel KV.
+// Consensus brief — AI-generated summary of NWS + CAIC + Tomer + global models.
+// Cached in Vercel Blob.
 // ---------------------------------------------------------------------------
 export interface ConsensusBrief {
-  text: string;        // 3–5 sentence plain-prose summary from Claude Haiku
+  text: string;        // 5–7 sentence plain-prose summary from Gemini
   generatedAt: string; // ISO 8601 timestamp from when the AI ran
 }
 
@@ -282,6 +285,7 @@ export interface AppState {
   activeView: ViewMode;
   activeChartVar: ChartVar;                  // which variable the chart plots
   activeHourlyVar: HourlyVar;                // which variable the hourly strip shows
+  activeTomerView: TomerView;                // which tab the Tomer card shows
   weather: Record<string, LocationWeather>; // keyed by Location.id
   caic: CAICZoneData;                        // zone-wide, shared across locations
   tomer: SourceResult<TomerVideo>;           // zone-wide, not per-location

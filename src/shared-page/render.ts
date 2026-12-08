@@ -193,7 +193,7 @@ export function makeRenderAll(store: Store, locations: RuntimeLocation[]): () =>
     // Clear their regions when non-CO so no skeleton/stale content lingers.
     if (loc.inColorado) {
       renderCAIC(state.caic.summary);
-      renderTomer(state.tomer);
+      renderTomer(state.tomer, state.activeTomerView, store.setActiveTomerView);
     } else {
       const caicEl  = document.getElementById("caic-region");
       const tomerEl = document.getElementById("tomer-region");

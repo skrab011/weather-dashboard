@@ -13,7 +13,7 @@
 // ---------------------------------------------------------------------------
 
 import { LOCATIONS } from "./locations";
-import { state, setActiveLocation, setActiveView, setActiveChartVar, setActiveHourlyVar, updateBrief } from "./store";
+import { state, setActiveLocation, setActiveView, setActiveChartVar, setActiveHourlyVar, setActiveTomerView, updateBrief } from "./store";
 import { fetchBrief } from "./shared/brief";
 import { fetchRadio } from "./shared/radio";
 import {
@@ -156,5 +156,5 @@ export function renderAll(): void {
   );
 
   renderCAIC(state.caic.summary);
-  renderTomer(state.tomer);
+  renderTomer(state.tomer, state.activeTomerView, setActiveTomerView);
 }

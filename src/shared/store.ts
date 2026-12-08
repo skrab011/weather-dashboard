@@ -29,6 +29,7 @@ import type {
   OpenMeteoForecast,
   SourceResult,
   TomerVideo,
+  TomerView,
   ViewMode,
 } from "./types";
 
@@ -75,6 +76,7 @@ export interface Store {
   setActiveView(view: ViewMode): void;
   setActiveChartVar(variable: ChartVar): void;
   setActiveHourlyVar(variable: HourlyVar): void;
+  setActiveTomerView(view: TomerView): void;
   updateLocationWeather(locationId: string, weather: LocationWeather): void;
   updateCAIC(data: CAICZoneData): void;
   updateTomer(data: SourceResult<TomerVideo>): void;
@@ -94,6 +96,7 @@ export function createStore(locations: Location[]): Store {
     activeView: "hourly",
     activeChartVar: "temp",
     activeHourlyVar: "temp",
+    activeTomerView: "summary",
     weather,
     caic:  emptyCAICZoneData(),
     tomer: emptyResult<TomerVideo>(),
@@ -132,6 +135,11 @@ export function createStore(locations: Location[]): Store {
 
     setActiveHourlyVar(variable: HourlyVar): void {
       state.activeHourlyVar = variable;
+      notify();
+    },
+
+    setActiveTomerView(view: TomerView): void {
+      state.activeTomerView = view;
       notify();
     },
 

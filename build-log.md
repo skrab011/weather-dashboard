@@ -1056,3 +1056,20 @@ Verify on the live app: ↻ Refresh the brief card to force a fresh generation, 
 - `api/caic.ts`: replaced `CAIC_PROXY` with `CAIC_API_BASE = "https://api.avalanche.state.co.us"` and updated `fetchSummary()` to request `/api/v2/zone_weather_forecasts/statewide/${encodeURIComponent(timestamp)}` where `timestamp` is `new Date().toISOString().replace(/\.\d{3}Z$/, "Z")`.
 - `api/brief.ts`: applied the exact same URL update in `fetchCAIC()` so the Consensus Brief includes CAIC's statewide write-up again.
 
+---
+
+## Gemini backend consolidation + Chris Tomer video analysis (2026-12-08)
+
+**Motivation:** The owner's Google AI Pro plan includes $10/month in Google Cloud / Gemini API credits. Consolidating all three AI tasks onto a single `GEMINI_API_KEY` brings recurring out-of-pocket AI spend to $0/month, retires two external billing accounts (Anthropic and ElevenLabs), and unlocks the owner's original vision of analyzing Chris Tomer's full daily YouTube videos (both audio commentary and on-screen snow/Berthoud Pass maps) directly via Gemini's native YouTube URL support — with zero scraping or audio-downloading fragility.
+
+**Decisions locked with owner before build:**
+1. **Mountain Weather Update card (Option B):** Show Gemini's Colorado-focused video summary on the card via a `Summary` / `Description` pill toggle (defaulting to `Summary`, with seamless fallback to the raw YouTube description if Gemini is ever unavailable).
+2. **Shared page (`/shared`):** Include Tomer's video context for Colorado locations (`inColorado === true`) only; non-Colorado locations strictly skip Tomer so mountain forecasts never influence non-Colorado briefs.
+3. **Attribution:** Allow the Consensus Brief announcer to naturally credit Chris Tomer by name on occasion when sharing a distinct call from his video.
+4. **Full Gemini consolidation:**
+   - Video digest (`api/tomer.ts` + `api/brief.ts`): `gemini-3.8-flash` (Agentic video mode with background polling + static low-res fallback, Structured JSON output `{ cardSummary, briefDigest }`). Cached once per `videoId` in Vercel Blob (`tomer-latest.json` + `tomer-inflight.json` concurrency lock; 60-min YouTube check interval; 36-hour freshness cap for inclusion in the brief).
+   - Brief writer (`api/brief.ts`): `gemini-4-hydrogen` (`thinking_level: "low"`, `max_output_tokens: 2048`, `store: false`), replacing `claude-haiku-5-5`.
+   - Radio Forecast TTS (`api/radio.ts`): `gemini-3.8-flash-tts` (`v1beta`, unary WAV `audio/wav` output), replacing ElevenLabs `eleven_turbo_v2_5`. Reads optional `GEMINI_TTS_VOICE` env var (supports custom AI Studio Voice Design `voice_...` IDs or prebuilt voices; defaults to `"Charon"`). Cache hash covers `TTS_MODEL|voiceId|speech` so voice/provider changes auto-regenerate and prune stale audio files.
+   - `vercel.json`: `functions["api/*.ts"].maxDuration = 120` (Fluid Compute on Hobby allows up to 300s) so once-daily 20-min video digestion never hits a 10s default timeout.
+
+**Local verification:** `npm run build` + strict `tsc --noEmit` across `src/` and all `api/*.ts` endpoints passed cleanly; 14/14 Playwright runtime checks passed across V1 (`/`) and V2 (`/shared`) covering the `Summary`/`Description` pill toggle, pixel alignment, `summary: null` fallback, `.wav` Radio playback, and Colorado vs non-Colorado gating.

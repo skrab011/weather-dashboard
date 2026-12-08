@@ -804,10 +804,14 @@ body {
 }
 
 /* =========================================================================
-   Chris Tomer description card
+   Chris Tomer Mountain Weather Update card
    ========================================================================= */
 
-/* Video title shown above the description in muted small text */
+#tomer-region .chart-var-toggle {
+  padding: 0 1rem;
+}
+
+/* Video title shown above the summary/description in muted small text */
 .tomer-video-title {
   font-size: 0.8rem;
   color: var(--fg-secondary);

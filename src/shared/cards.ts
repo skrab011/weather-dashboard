@@ -29,6 +29,7 @@ import type {
   SourceResult,
   SunTimes,
   TomerVideo,
+  TomerView,
 } from "./types";
 import { currentSeriesValue, seriesValueAt, sumSeriesNextHours } from "./nws";
 import { renderOverlayChart } from "./chart";
@@ -873,14 +874,19 @@ export function renderBrief(
 }
 
 // ---------------------------------------------------------------------------
-// Chris Tomer description card.
+// Chris Tomer Mountain Weather Update card.
 //
-// Displays the description text from his latest "Mountain Weather Update"
-// video. No embed, no link — description text only, per spec.
-// The video title is shown in small muted text above the description so
-// the user can see which video the description belongs to.
+// When Gemini's Colorado video summary (`d.summary`) is available, renders a
+// Summary / Description pill toggle (matching the Hourly and Chart toggles)
+// defaulting to Gemini's summary. When `d.summary` is null (e.g. Gemini failed
+// or key is unset), omits the toggle and cleanly displays his posted YouTube
+// description text.
 // ---------------------------------------------------------------------------
-export function renderTomer(result: SourceResult<TomerVideo>): void {
+export function renderTomer(
+  result: SourceResult<TomerVideo>,
+  activeView: TomerView = "summary",
+  onSelectView?: (view: TomerView) => void,
+): void {
   const el = document.getElementById("tomer-region")!;
 
   if (!result.data && !result.error && !result.lastGoodData) {
@@ -892,7 +898,7 @@ export function renderTomer(result: SourceResult<TomerVideo>): void {
     el.innerHTML = `
       <section class="card card--error">
         <h2 class="card-title">Mountain Weather Update</h2>
-        <p class="card-empty">Could not load video description.</p>
+        <p class="card-empty">Could not load video update.</p>
         ${cardFooter(null, result.error)}
       </section>`;
     return;
@@ -902,22 +908,32 @@ export function renderTomer(result: SourceResult<TomerVideo>): void {
   const ts = result.lastUpdated ?? result.lastGoodUpdated;
   const isStale = !!result.error && !!result.lastGoodData;
 
-  // Format the publish date as a readable string for the footer
   const published = d.publishedAt
     ? new Date(d.publishedAt).toLocaleDateString([], {
         weekday: "short", month: "short", day: "numeric",
       })
     : null;
 
-  // Preserve line breaks from the YouTube description (newlines → <br>)
-  const descHtml = d.description
+  const hasSummary = !!d.summary;
+  const effectiveView: TomerView = hasSummary ? activeView : "description";
+  const rawBody = effectiveView === "summary" && d.summary ? d.summary : d.description;
+
+  const bodyHtml = rawBody
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
     .replace(/\n/g, "<br>");
 
-  // Single merged footer: "Posted Sat, Jul 4 · Last updated 6:45 AM"
-  // (error note first when showing stale data, same as cardFooter).
+  const viewBtn = (v: TomerView, label: string) =>
+    `<button class="chart-var-btn${effectiveView === v ? " chart-var-btn--active" : ""}" data-tomer-view="${v}">${label}</button>`;
+
+  const toggleHtml = hasSummary
+    ? `<div class="chart-var-toggle" role="group" aria-label="Mountain Weather Update view">
+         ${viewBtn("summary", "Summary")}
+         ${viewBtn("description", "Description")}
+       </div>`
+    : "";
+
   const footerParts: string[] = [];
   if (result.error) footerParts.push(`<span class="footer-error">⚠ ${result.error}</span>`);
   if (published) footerParts.push(`Posted ${published}`);
@@ -926,9 +942,19 @@ export function renderTomer(result: SourceResult<TomerVideo>): void {
   el.innerHTML = `
     <section class="card${isStale ? " card--error" : ""}">
       <h2 class="card-title">Mountain Weather Update</h2>
+      ${toggleHtml}
       <p class="tomer-video-title">${d.title}</p>
-      <div class="tomer-body">${descHtml}</div>
+      <div class="tomer-body">${bodyHtml}</div>
       ${footerParts.length ? `<footer class="card-footer">${footerParts.join(" · ")}</footer>` : ""}
     </section>
   `;
+
+  if (hasSummary && onSelectView) {
+    el.querySelectorAll<HTMLButtonElement>("[data-tomer-view]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const next = btn.dataset.tomerView as TomerView;
+        if (next && next !== effectiveView) onSelectView(next);
+      });
+    });
+  }
 }

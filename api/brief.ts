@@ -1,14 +1,23 @@
 // ---------------------------------------------------------------------------
-// GET /api/brief — generates and caches the AI consensus brief.
+// GET /api/brief — generates and caches the AI consensus brief via Gemini.
 //
 // Normal page loads: serves the cached blob while it is younger than
 //                    BRIEF_MAX_AGE_MS; past that age the load regenerates
 //                    and re-caches (stale cache still serves as the fallback
 //                    if generation fails, so the card never goes blank).
 // Manual refresh:    ?refresh=true triggers a fresh generation and re-caches.
+//
+// Models (all behind GEMINI_API_KEY):
+//   • Brief writer:      gemini-4-hydrogen (thinking_level: "low")
+//   • Tomer video digest: gemini-3.8-flash (shared `tomer-latest.json` Blob
+//                         cache with /api/tomer; Colorado locations only, and
+//                         only included when the video is ≤ 36 hours old).
+//
 // All generation logic lives in this single file to avoid inter-api imports
 // which Vercel's bundler does not handle reliably.
 // ---------------------------------------------------------------------------
+
+import { GoogleGenAI } from "@google/genai";
 
 type Req = { method?: string; query?: Record<string, string | string[]> };
 type Res = { status: (c: number) => Res; json: (b: unknown) => void; setHeader: (n: string, v: string) => void };
@@ -19,34 +28,55 @@ type Res = { status: (c: number) => Res; json: (b: unknown) => void; setHeader: 
 interface NWSPeriod { startTime: string; temperature: number; shortForecast: string; windSpeed: string; windDirection: string; name: string; probabilityOfPrecipitation?: { value: number | null } }
 interface NWSAlert  { event: string; headline: string; expires?: string }
 
+interface CachedTomerData {
+  videoId:     string;
+  title:       string;
+  description: string;
+  publishedAt: string;
+  cardSummary: string | null;
+  briefDigest: string | null;
+  digestModel: string | null;
+  checkedAt:   string;
+}
+
+interface InflightLock {
+  videoId:   string;
+  startedAt: number;
+}
+
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
-const ANTHROPIC_API = "https://api.anthropic.com/v1/messages";
-const NWS_BASE      = "https://api.weather.gov";
-const CAIC_API_BASE = "https://api.avalanche.state.co.us";
-const LOOPER_BASE   = "https://looper.avalanche.state.co.us";
+const BRIEF_MODEL            = "gemini-4-hydrogen";
+const TOMER_VIDEO_MODEL      = "gemini-3.8-flash";
+const NWS_BASE               = "https://api.weather.gov";
+const CAIC_API_BASE          = "https://api.avalanche.state.co.us";
+const LOOPER_BASE            = "https://looper.avalanche.state.co.us";
+const YT_BASE                = "https://www.googleapis.com/youtube/v3";
+const TOMER_TITLE_FILTER     = "mountain weather update";
 // V1 personal-page defaults — unchanged
-const BRIEF_LAT     =  39.619625;
-const BRIEF_LON     = -106.090422;
-const NWS_UA        = "weather-dashboard/1.0 (jskraba0601@gmail.com)";
-const CAIC_HEADERS  = { "User-Agent": "Mozilla/5.0 (compatible; weather-dashboard/1.0)", "Referer": "https://avalanche.state.co.us/", "Origin": "https://avalanche.state.co.us" };
-const BLOB_NAME     = "consensus-brief.json";
+const BRIEF_LAT              =  39.619625;
+const BRIEF_LON              = -106.090422;
+const NWS_UA                 = "weather-dashboard/1.0 (jskraba0601@gmail.com)";
+const CAIC_HEADERS           = { "User-Agent": "Mozilla/5.0 (compatible; weather-dashboard/1.0)", "Referer": "https://avalanche.state.co.us/", "Origin": "https://avalanche.state.co.us" };
+const BLOB_NAME              = "consensus-brief.json";
+const TOMER_BLOB_NAME        = "tomer-latest.json";
+const TOMER_LOCK_BLOB        = "tomer-inflight.json";
+const YT_CHECK_MAX_AGE       = 60 * 60_000;      // 1 hour YouTube check interval
+const TOMER_MAX_VIDEO_AGE_MS = 36 * 3_600_000;   // skip videos older than 36h in today's brief
+const LOCK_TTL_MS            = 95_000;
 
 // How old a cached brief may get before a normal page load regenerates it.
-// The Blob cache itself never expires, so without this check the brief only
-// ever updated on a manual ↻ Refresh (the "Generated" stamp froze at the last
-// manual refresh while "Last updated" kept advancing).
 const BRIEF_MAX_AGE_MS = 30 * 60_000; // 30 minutes
 
-// True when the cached brief is younger than BRIEF_MAX_AGE_MS. A missing or
-// unparsable generatedAt counts as stale (NaN comparisons are false).
 function isFresh(cached: BriefResult): boolean {
   return Date.now() - Date.parse(cached.generatedAt) < BRIEF_MAX_AGE_MS;
 }
 
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
 // ---------------------------------------------------------------------------
-// US bounding box — blocks non-US coordinates on the new lat/lon path.
+// US bounding box — blocks non-US coordinates on the lat/lon path.
 // ---------------------------------------------------------------------------
 const US_LAT_MIN = 24.0, US_LAT_MAX = 49.5;
 const US_LON_MIN = -125.0, US_LON_MAX = -66.0;
@@ -65,49 +95,67 @@ function locationBlobName(lat: number, lon: number): string {
 // ---------------------------------------------------------------------------
 export interface BriefResult { text: string; generatedAt: string }
 
-async function readCached(blobName: string): Promise<BriefResult | null> {
+async function readBlobJson<T>(blobName: string): Promise<T | null> {
   try {
     const token = process.env.BLOB_READ_WRITE_TOKEN;
     if (!token) return null;
     const { list } = await import("@vercel/blob");
-    // Strip .json suffix to use as prefix for the list query
     const prefix = blobName.replace(/\.json$/, "");
     const { blobs } = await list({ prefix, token });
-    if (blobs.length === 0) return null;
-    // Cache-bust: blob URLs are edge-cached (up to cacheControlMaxAge), and the
-    // brief is overwritten at a fixed pathname — a bare fetch could return a
-    // previous brief. A unique query string forces a fresh read.
-    const r = await fetch(`${blobs[0].url}?ts=${Date.now()}`);
+    const match = blobs.find((b) => b.pathname === blobName) ?? blobs[0];
+    if (!match) return null;
+    // Cache-bust: blob URLs are edge-cached, and fixed pathnames are overwritten.
+    const r = await fetch(`${match.url}?ts=${Date.now()}`);
     if (!r.ok) return null;
-    return r.json() as Promise<BriefResult>;
-  } catch { return null; }
+    return (await r.json()) as T;
+  } catch {
+    return null;
+  }
 }
 
-async function writeCached(blobName: string, result: BriefResult): Promise<void> {
+async function writeBlobJson(blobName: string, data: unknown): Promise<void> {
   try {
     const token = process.env.BLOB_READ_WRITE_TOKEN;
     if (!token) return;
     const { put } = await import("@vercel/blob");
-    // allowOverwrite is required: since @vercel/blob v1, put() to an existing
-    // pathname throws without it, which froze the cached brief at first write.
-    // cacheControlMaxAge at the 60s minimum (default is one month) so the edge
-    // cache in front of the blob URL can't serve a long-stale brief either.
-    await put(blobName, JSON.stringify(result), { access: "public", addRandomSuffix: false, allowOverwrite: true, cacheControlMaxAge: 60, contentType: "application/json", token });
+    await put(blobName, JSON.stringify(data), {
+      access: "public",
+      addRandomSuffix: false,
+      allowOverwrite: true,
+      cacheControlMaxAge: 60,
+      contentType: "application/json",
+      token,
+    });
   } catch (err) {
-    // Non-fatal (the fresh brief is still returned to the caller), but log it —
-    // a silent failure here starves /api/radio and normal page loads of updates.
-    console.error("brief writeCached failed:", err instanceof Error ? err.message : err);
+    console.error(`brief writeBlobJson(${blobName}) failed:`, err instanceof Error ? err.message : err);
   }
+}
+
+async function deleteBlob(blobName: string): Promise<void> {
+  try {
+    const token = process.env.BLOB_READ_WRITE_TOKEN;
+    if (!token) return;
+    const { list, del } = await import("@vercel/blob");
+    const prefix = blobName.replace(/\.json$/, "");
+    const { blobs } = await list({ prefix, token });
+    const urls = blobs.filter((b) => b.pathname === blobName).map((b) => b.url);
+    if (urls.length > 0) await del(urls, { token });
+  } catch {
+    /* non-fatal */
+  }
+}
+
+async function readCached(blobName: string): Promise<BriefResult | null> {
+  return readBlobJson<BriefResult>(blobName);
+}
+
+async function writeCached(blobName: string, result: BriefResult): Promise<void> {
+  await writeBlobJson(blobName, result);
 }
 
 // ---------------------------------------------------------------------------
 // NWS Area Forecast Discussion (AFD) — the forecaster-written regional
-// narrative published nationwide, free and keyless. Two sequential calls:
-//   1. /products/types/AFD/locations/{office} → list, newest first
-//   2. the latest product's @id            → { productText }
-// Self-contained and non-throwing: any failure returns "Unavailable" so a
-// missing AFD never blocks brief generation (failure isolation).
-// The text is collapsed and length-capped to keep AI token cost trivial.
+// narrative published nationwide, free and keyless.
 // ---------------------------------------------------------------------------
 async function fetchAFD(office: string): Promise<string> {
   if (!office) return "Unavailable";
@@ -181,10 +229,6 @@ async function fetchNWS(lat: number, lon: number): Promise<{ alerts: string; hou
 // ---------------------------------------------------------------------------
 // CAIC data fetch
 // ---------------------------------------------------------------------------
-// Return the milliseconds to add to a looper timestamp to convert it to UTC.
-// The looper encodes Mountain local time as if it were UTC (Highcharts
-// useUTC:false), so we add the Mountain UTC offset at request time:
-// 6 h during MDT (UTC−6) and 7 h during MST (UTC−7).
 function looperOffsetMs(): number {
   const parts = new Intl.DateTimeFormat("en-US", {
     timeZone: "America/Denver",
@@ -195,7 +239,6 @@ function looperOffsetMs(): number {
   return m ? parseInt(m[1], 10) * 3_600_000 : 7 * 3_600_000; // fallback: MST
 }
 
-// ---------------------------------------------------------------------------
 function extractArray(text: string, from: number): string | null {
   const start = text.indexOf("[", from);
   if (start === -1) return null;
@@ -249,12 +292,7 @@ async function fetchCAIC(lat: number, lon: number): Promise<{ summary: string; p
 }
 
 // ---------------------------------------------------------------------------
-// Open-Meteo data fetch (one model) — server side, for the brief's multi-model
-// comparison. Keyless, self-contained, non-throwing. Returns a compact hourly
-// temperature listing (next 48h) labeled in Mountain time to match the NWS
-// hourly block so Claude can compare matching timestamps, or "Unavailable".
-// Called once per model (ECMWF, GFS) so the brief sees the same models the
-// chart draws.
+// Open-Meteo data fetch (one model) — server side, for multi-model comparison
 // ---------------------------------------------------------------------------
 async function fetchOpenMeteoModel(lat: number, lon: number, model: string): Promise<string> {
   try {
@@ -289,32 +327,265 @@ async function fetchOpenMeteoModel(lat: number, lon: number, model: string): Pro
 }
 
 // ---------------------------------------------------------------------------
-// Generate brief via Claude Haiku
+// Chris Tomer video digest — shares `tomer-latest.json` in Vercel Blob with
+// /api/tomer so each daily YouTube video is analyzed at most once. Self-
+// contained and non-throwing: any failure returns "Unavailable". Videos older
+// than 36 hours are omitted so stale forecasts never bleed into today's brief.
+// ---------------------------------------------------------------------------
+const TOMER_DIGEST_SCHEMA = {
+  type: "object",
+  properties: {
+    cardSummary: {
+      type: "string",
+      description:
+        "Clean, readable multi-paragraph plain-text summary (2 to 4 short paragraphs separated by blank lines; no markdown headers, bullet symbols, or asterisks) for the Mountain Weather Update card.",
+    },
+    briefDigest: {
+      type: "string",
+      description:
+        "Fact-dense meteorological notes (150 to 250 words) capturing Colorado Central & Northern Mountains / Summit County / I-70 / Berthoud Pass snow totals (spoken and on-screen maps), storm timing windows, temperature trends, and broader Western jet-stream pattern.",
+    },
+  },
+  required: ["cardSummary", "briefDigest"],
+};
+
+function formatTomerForPrompt(title: string, publishedAt: string, digestOrDesc: string): string {
+  const ageMs = Date.now() - Date.parse(publishedAt);
+  if (isNaN(ageMs) || ageMs > TOMER_MAX_VIDEO_AGE_MS) {
+    return "No new video within the last 36 hours — omit Chris Tomer from today's brief.";
+  }
+  const postedMT = new Date(publishedAt).toLocaleString("en-US", {
+    weekday: "short",
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+    timeZone: "America/Denver",
+  });
+  return `Video: "${title}" (posted ${postedMT} Mountain Time)\n${digestOrDesc}`;
+}
+
+async function digestTomerVideo(
+  geminiKey: string,
+  videoId: string,
+  title: string,
+  description: string,
+  publishedAt: string,
+): Promise<{ cardSummary: string; briefDigest: string }> {
+  const ai = new GoogleGenAI({ apiKey: geminiKey });
+  const youtubeUrl = `https://www.youtube.com/watch?v=${videoId}`;
+  const prompt = `You are analyzing Meteorologist Chris Tomer's daily YouTube forecast video ("${title}", published ${publishedAt}).
+His posted video description is:
+${description}
+
+Watch and listen to the full video — paying close attention to BOTH his spoken commentary AND his on-screen graphics (snow-accumulation maps, storm-track/jet-stream charts, and high-elevation temperature charts such as Berthoud Pass / Winter Park).
+
+Produce a JSON object with two fields:
+1. "cardSummary": A clear, well-written plain-text summary (2 to 4 short paragraphs separated by blank lines; NO markdown headings, bullet symbols, or asterisks) for a Colorado mountain weather dashboard card. Lead with what Chris Tomer forecasts specifically for Colorado's Central and Northern Mountains (Summit County, the I-70 corridor, Breckenridge, Keystone, Copper, Arapahoe Basin, Loveland, Vail, and Berthoud Pass / Winter Park) — including storm timing windows, snow accumulation ranges from his maps or commentary, and temperature/wind trends. Then briefly note his broader 7–10 day Western storm-track pattern or any secondary waves he is watching. (If an off-season video barely covers Colorado, state that plainly and summarize his main Rockies/Western pattern takeaway.)
+2. "briefDigest": Compact, fact-dense meteorological notes (150 to 250 words) for a radio weather announcer covering Colorado. List concrete dates/timing windows, Colorado Central Mountains / Summit County / Northern Mountains snow-total ranges from his maps, elevation temperature trends, and where Tomer expresses high confidence or uncertainty.`;
+
+  const parseDigest = (raw: string) => {
+    const cleaned = raw.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "").trim();
+    const p = JSON.parse(cleaned) as { cardSummary?: unknown; briefDigest?: unknown };
+    if (typeof p.cardSummary === "string" && p.cardSummary.trim() &&
+        typeof p.briefDigest === "string" && p.briefDigest.trim()) {
+      return { cardSummary: p.cardSummary.trim(), briefDigest: p.briefDigest.trim() };
+    }
+    return null;
+  };
+
+  try {
+    let interaction = await ai.interactions.create({
+      model: TOMER_VIDEO_MODEL,
+      input: [
+        { type: "video", uri: youtubeUrl, processing: "agentic" },
+        { type: "text", text: prompt },
+      ],
+      response_format: { type: "text", mime_type: "application/json", schema: TOMER_DIGEST_SCHEMA },
+      generation_config: { thinking_level: "low", max_output_tokens: 3000 },
+      background: true,
+    });
+
+    const deadline = Date.now() + 85_000;
+    while (
+      (interaction.status === "in_progress" || interaction.status === "queued") &&
+      Date.now() < deadline
+    ) {
+      await sleep(3_000);
+      interaction = await ai.interactions.get(interaction.id);
+    }
+    if (interaction.status === "completed" && interaction.output_text) {
+      const parsed = parseDigest(interaction.output_text);
+      if (parsed) return parsed;
+    }
+  } catch {
+    /* fall through to static pass */
+  }
+
+  const fallback = await ai.interactions.create({
+    model: TOMER_VIDEO_MODEL,
+    input: [
+      { type: "video", uri: youtubeUrl },
+      { type: "text", text: prompt },
+    ],
+    response_format: { type: "text", mime_type: "application/json", schema: TOMER_DIGEST_SCHEMA },
+    generation_config: { thinking_level: "low", max_output_tokens: 3000 },
+    store: false,
+  });
+
+  const parsed = fallback.output_text ? parseDigest(fallback.output_text) : null;
+  if (!parsed) throw new Error("Empty or malformed Gemini video digest");
+  return parsed;
+}
+
+async function fetchTomerForBrief(geminiKey: string): Promise<string> {
+  try {
+    const cached = await readBlobJson<CachedTomerData>(TOMER_BLOB_NAME);
+    const checkedRecently =
+      cached && Date.now() - Date.parse(cached.checkedAt) < YT_CHECK_MAX_AGE;
+
+    // 1. Fresh cache hit in Blob — instant 0-cost reuse.
+    if (cached && checkedRecently && cached.briefDigest) {
+      return formatTomerForPrompt(cached.title, cached.publishedAt, cached.briefDigest);
+    }
+
+    // 2. If /api/tomer is currently digesting a new video right now, wait for it.
+    const lock = await readBlobJson<InflightLock>(TOMER_LOCK_BLOB);
+    if (lock && Date.now() - lock.startedAt < LOCK_TTL_MS) {
+      const waitDeadline = Date.now() + 75_000;
+      while (Date.now() < waitDeadline) {
+        await sleep(3_000);
+        const peer = await readBlobJson<CachedTomerData>(TOMER_BLOB_NAME);
+        if (peer && peer.videoId === lock.videoId && peer.briefDigest) {
+          return formatTomerForPrompt(peer.title, peer.publishedAt, peer.briefDigest);
+        }
+      }
+    }
+
+    // 3. Otherwise check YouTube (if YOUTUBE_API_KEY is available).
+    const ytKey = process.env.YOUTUBE_API_KEY;
+    if (!ytKey) {
+      return cached?.briefDigest
+        ? formatTomerForPrompt(cached.title, cached.publishedAt, cached.briefDigest)
+        : "Unavailable";
+    }
+
+    const chRes = await fetch(`${YT_BASE}/channels?part=id&forHandle=thechristomer&key=${ytKey}`, { signal: AbortSignal.timeout(8_000) });
+    if (!chRes.ok) throw new Error(`YouTube channels ${chRes.status}`);
+    const chJson = (await chRes.json()) as { items?: Array<{ id: string }> };
+    const channelId = chJson.items?.[0]?.id;
+    if (!channelId) throw new Error("Channel not found");
+
+    const sParams = new URLSearchParams({
+      part: "snippet",
+      channelId,
+      q: "Mountain Weather Update",
+      type: "video",
+      order: "date",
+      maxResults: "10",
+      key: ytKey,
+    });
+    const sRes = await fetch(`${YT_BASE}/search?${sParams}`, { signal: AbortSignal.timeout(8_000) });
+    if (!sRes.ok) throw new Error(`YouTube search ${sRes.status}`);
+    const sJson = (await sRes.json()) as {
+      items?: Array<{ id: { videoId: string }; snippet: { title: string; publishedAt: string } }>;
+    };
+    const match = (sJson.items ?? []).find((i) => i.snippet.title.toLowerCase().includes(TOMER_TITLE_FILTER));
+    if (!match) return "Unavailable";
+
+    const { videoId } = match.id;
+    const { title, publishedAt } = match.snippet;
+
+    // Same video ID already digested in Blob → refresh checkedAt and reuse ($0 Gemini cost).
+    if (cached && cached.videoId === videoId && cached.briefDigest) {
+      await writeBlobJson(TOMER_BLOB_NAME, { ...cached, checkedAt: new Date().toISOString() });
+      return formatTomerForPrompt(title, publishedAt, cached.briefDigest);
+    }
+
+    const vRes = await fetch(`${YT_BASE}/videos?${new URLSearchParams({ part: "snippet", id: videoId, key: ytKey })}`, { signal: AbortSignal.timeout(8_000) });
+    const vJson = vRes.ok ? ((await vRes.json()) as { items?: Array<{ snippet: { description: string } }> }) : null;
+    const description = vJson?.items?.[0]?.snippet?.description ?? "";
+
+    // Skip running a 20-min Gemini video pass if the video is already > 36h old
+    // and only /api/brief requested it (/api/tomer will populate the card when visited).
+    if (Date.now() - Date.parse(publishedAt) > TOMER_MAX_VIDEO_AGE_MS) {
+      return "No new video within the last 36 hours — omit Chris Tomer from today's brief.";
+    }
+
+    // Re-check lock right before starting Gemini in case /api/tomer acquired it during our YT lookup.
+    const secondLock = await readBlobJson<InflightLock>(TOMER_LOCK_BLOB);
+    if (secondLock && secondLock.videoId === videoId && Date.now() - secondLock.startedAt < LOCK_TTL_MS) {
+      const waitDeadline = Date.now() + 75_000;
+      while (Date.now() < waitDeadline) {
+        await sleep(3_000);
+        const peer = await readBlobJson<CachedTomerData>(TOMER_BLOB_NAME);
+        if (peer && peer.videoId === videoId && peer.briefDigest) {
+          return formatTomerForPrompt(peer.title, peer.publishedAt, peer.briefDigest);
+        }
+      }
+    }
+
+    await writeBlobJson(TOMER_LOCK_BLOB, { videoId, startedAt: Date.now() } satisfies InflightLock);
+    try {
+      const digest = await digestTomerVideo(geminiKey, videoId, title, description, publishedAt);
+      await writeBlobJson(TOMER_BLOB_NAME, {
+        videoId,
+        title,
+        description,
+        publishedAt,
+        cardSummary: digest.cardSummary,
+        briefDigest: digest.briefDigest,
+        digestModel: TOMER_VIDEO_MODEL,
+        checkedAt: new Date().toISOString(),
+      } satisfies CachedTomerData);
+      return formatTomerForPrompt(title, publishedAt, digest.briefDigest);
+    } catch {
+      return description
+        ? formatTomerForPrompt(title, publishedAt, description)
+        : "Unavailable";
+    } finally {
+      await deleteBlob(TOMER_LOCK_BLOB);
+    }
+  } catch {
+    return "Unavailable";
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Generate brief via Gemini 4 Hydrogen
 // ---------------------------------------------------------------------------
 async function generateBrief(lat: number, lon: number, inColorado: boolean): Promise<BriefResult> {
-  const apiKey = process.env.ANTHROPIC_API_KEY;
-  if (!apiKey) throw new Error("ANTHROPIC_API_KEY is not set");
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) throw new Error("GEMINI_API_KEY is not set");
 
   const nwsPromise = fetchNWS(lat, lon).catch(() => ({ alerts: "Unavailable", hourly: "Unavailable", sevenDay: "Unavailable", afd: "Unavailable" }));
-  // Only fetch CAIC when the location is in Colorado
+  // Strictly Colorado-gated: neither CAIC nor Chris Tomer is ever fetched or
+  // injected into the prompt for non-Colorado locations on /shared.
   const caicPromise = inColorado
     ? fetchCAIC(lat, lon).catch(() => ({ summary: "Unavailable", pointForecast: "Unavailable" }))
     : Promise.resolve(null);
-  // Global models for every location — the brief's second/third opinions, same
-  // models the chart draws: ECMWF (European) and GFS (American).
+  const tomerPromise = inColorado
+    ? fetchTomerForBrief(apiKey)
+    : Promise.resolve(null);
   const ecmwfPromise = fetchOpenMeteoModel(lat, lon, "ecmwf_ifs025");
   const gfsPromise   = fetchOpenMeteoModel(lat, lon, "gfs_seamless");
 
-  const [nws, caic, ecmwf, gfs] = await Promise.all([nwsPromise, caicPromise, ecmwfPromise, gfsPromise]);
+  const [nws, caic, tomer, ecmwf, gfs] = await Promise.all([
+    nwsPromise,
+    caicPromise,
+    tomerPromise,
+    ecmwfPromise,
+    gfsPromise,
+  ]);
 
-  // co=true  → NWS + CAIC consensus brief (Colorado mountain locations)
-  // co=false → NWS-only forecast brief (non-Colorado locations)
+  // co=true  → NWS + CAIC + Chris Tomer consensus brief (Colorado locations)
+  // co=false → NWS-only forecast brief (non-Colorado locations — Tomer excluded)
   const prompt = caic
-    ? `You are a warm, personable radio weather announcer for a Colorado mountain location. Your summary is read aloud on the air, so write it to be heard, not read on a page.
+    ? `You are a warm, personable radio weather announcer for a Colorado location (coordinates ${lat.toFixed(2)}, ${lon.toFixed(2)}). Your summary is read aloud on the air, so write it to be heard, not read on a page.
 
-Give a 5–7 sentence spoken forecast in flowing, natural prose with a friendly on-air personality. Open with an easy conversational lead-in, then walk the listener through what to expect. Focus on where the forecasts (NWS, CAIC, and the ECMWF and GFS models) agree, and call out any meaningful disagreement — for example if a model runs notably warmer or colder, or times a change differently — but phrase it the way an announcer would ("the models are split on…", "there's still some question about…"), never by reciting source names like a table. Use the NWS forecaster discussion for reasoning and timing, but translate any technical terms (e.g. "shortwave trough", "h5 ridging", "CAA") into plain language. Translate numbers into practical terms ("breezy this afternoon", "staying in the 60s").
+Give a 5–7 sentence spoken forecast in flowing, natural prose with a friendly on-air personality. Open with an easy conversational lead-in, then walk the listener through what to expect. Focus on where the forecasts (NWS, CAIC, Meteorologist Chris Tomer's video analysis when recent and relevant to this location's terrain, and the ECMWF and GFS models) agree, and call out any meaningful disagreement — for example if a model runs notably warmer or colder, or times a storm differently. Phrase raw data model differences naturally ("the models are split on…", "there's still some question about…") rather than reciting feed acronyms like a table, though you may naturally credit Chris Tomer by name on occasion when sharing a specific storm-timing insight, snow outlook, or pattern call from his video analysis so the listener knows where that perspective comes from. Use the NWS forecaster discussion for reasoning and timing, translating any technical terms (e.g. "shortwave trough", "h5 ridging", "CAA") into plain language, and translate numbers into practical terms ("breezy this afternoon", "highs in the twenties").
 
-Write for the ear: smooth spoken transitions between ideas, an easy conversational rhythm, and a little friendly warmth. Do not use symbols, abbreviations, bullet points, parentheticals, or markdown — spell things out the way you'd say them aloud. Do not add a greeting such as "good morning" (one is added automatically before your text). Flowing prose only.
+Write for the ear: smooth spoken transitions between ideas, an easy conversational rhythm, and a little friendly warmth. Do not use symbols, abbreviations, bullet points, parentheticals, or markdown — spell things out the way you'd say them aloud (for example, write "degrees" or omit it naturally rather than using °F, and spell out "Interstate seventy" if mentioned). Do not add a greeting such as "good morning" (one is added automatically before your text). Flowing prose only.
 
 NWS ACTIVE ALERTS:
 ${nws.alerts}
@@ -334,6 +605,9 @@ ${caic.summary}
 CAIC POINT FORECAST (next 48h):
 ${caic.pointForecast}
 
+CHRIS TOMER MOUNTAIN WEATHER UPDATE (VIDEO ANALYSIS):
+${tomer ?? "Unavailable"}
+
 ECMWF (EUROPEAN MODEL) HOURLY TEMPERATURE (next 48h):
 ${ecmwf}
 
@@ -341,7 +615,7 @@ GFS (AMERICAN MODEL) HOURLY TEMPERATURE (next 48h):
 ${gfs}`
     : `You are a warm, personable radio weather announcer. Your summary is read aloud on the air, so write it to be heard, not read on a page.
 
-Give a 5–7 sentence spoken forecast in flowing, natural prose with a friendly on-air personality. Open with an easy conversational lead-in, then walk the listener through what to expect. Compare the NWS forecast with the ECMWF and GFS models — note where they agree and call out any notable differences (one running warmer or colder, or timing a change differently) — but phrase it the way an announcer would ("the models are split on…", "there's still some question about…"), never by reciting source names like a table. Use the NWS forecaster discussion for reasoning and timing, but translate any technical terms (e.g. "shortwave trough", "h5 ridging", "CAA") into plain language. Translate numbers into practical terms ("breezy this afternoon", "staying in the 60s").
+Give a 5–7 sentence spoken forecast in flowing, natural prose with a friendly on-air personality. Open with an easy conversational lead-in, then walk the listener through what to expect. Compare the NWS forecast with the ECMWF and GFS models — note where they agree and call out any notable differences (one running warmer or colder, or timing a change differently) — but phrase it the way an announcer would ("the models are split on…", "there's still some question about…"), never by reciting source names like a table. Use the NWS forecaster discussion for reasoning and timing, but translate any technical terms (e.g. "shortwave trough", "h5 ridging", "CAA") into plain language. Translate numbers into practical terms ("breezy this afternoon", "staying in the sixties").
 
 Write for the ear: smooth spoken transitions between ideas, an easy conversational rhythm, and a little friendly warmth. Do not use symbols, abbreviations, bullet points, parentheticals, or markdown — spell things out the way you'd say them aloud. Do not add a greeting such as "good morning" (one is added automatically before your text). Flowing prose only.
 
@@ -363,38 +637,21 @@ ${ecmwf}
 GFS (AMERICAN MODEL) HOURLY TEMPERATURE (next 48h):
 ${gfs}`;
 
-  const aiRes = await fetch(ANTHROPIC_API, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "x-api-key": apiKey, "anthropic-version": "2023-06-01" },
-    // Haiku 5.5 thinks before writing by default; that thinking counts toward
-    // max_tokens, so the cap leaves room for it. Low effort keeps thinking
-    // short — plenty for a 5–7 sentence summary.
-    body: JSON.stringify({
-      model: "claude-haiku-5-5",
-      max_tokens: 2000,
-      output_config: { effort: "low" },
-      messages: [{ role: "user", content: prompt }],
-    }),
-    signal: AbortSignal.timeout(30_000),
+  const ai = new GoogleGenAI({ apiKey });
+  const interaction = await ai.interactions.create({
+    model: BRIEF_MODEL,
+    input: prompt,
+    generation_config: {
+      thinking_level: "low",
+      max_output_tokens: 2048,
+    },
+    store: false,
   });
 
-  if (!aiRes.ok) throw new Error(`Anthropic API ${aiRes.status}: ${await aiRes.text().catch(() => aiRes.statusText)}`);
+  const text = interaction.output_text?.trim() ?? "";
+  if (!text) throw new Error(`Empty response from Gemini (${interaction.status})`);
 
-  const aiJson = await aiRes.json() as {
-    stop_reason?: string;
-    stop_details?: { category?: string | null } | null;
-    content: Array<{ type: string; text?: string }>;
-  };
-  // Safety filters can decline a request (HTTP 200, stop_reason "refusal").
-  // Unlikely for a forecast, but surface it clearly rather than as "empty".
-  if (aiJson.stop_reason === "refusal") {
-    throw new Error(`Claude declined the request (category: ${aiJson.stop_details?.category ?? "unknown"})`);
-  }
-  // Read by type, not position — the response may start with thinking blocks.
-  const text = aiJson.content.find(b => b.type === "text")?.text ?? "";
-  if (!text) throw new Error("Empty response from Claude");
-
-  return { text: text.trim(), generatedAt: new Date().toISOString() };
+  return { text, generatedAt: new Date().toISOString() };
 }
 
 // ---------------------------------------------------------------------------
@@ -423,8 +680,6 @@ export default async function handler(req: Req, res: Res): Promise<void> {
   try {
     if (!wantsRefresh) {
       const cached = await readCached(blobName);
-      // Serve the cache only while it's fresh — an aged-out brief falls
-      // through to regeneration exactly like a missing one.
       if (cached && isFresh(cached)) { res.status(200).json({ ...cached, error: null }); return; }
     }
     const result = await generateBrief(lat, lon, inColorado);
