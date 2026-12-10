@@ -10,9 +10,9 @@
 // brief, the greeting, the model, or the configured voice.
 //
 // Voice selection:
-//   Reads `GEMINI_TTS_VOICE` from environment variables if set (accepts either
-//   a custom Google AI Studio Voice Design ID like `voice_...` or any prebuilt
-//   Gemini 3.8 TTS voice name), falling back to `DEFAULT_TTS_VOICE` ("Charon").
+//   Defaults to the owner's custom Google AI Studio Voice Design persona
+//   (`voice_3ak2ejf65r04`), with optional override via `GEMINI_TTS_VOICE`
+//   environment variable if ever needed.
 //
 // All logic lives in this single file to avoid inter-api imports which
 // Vercel's bundler does not handle reliably.
@@ -28,7 +28,7 @@ type Res = { status: (c: number) => Res; json: (b: unknown) => void; setHeader: 
 // Constants
 // ---------------------------------------------------------------------------
 const TTS_MODEL         = "gemini-3.8-flash-tts";
-const DEFAULT_TTS_VOICE = "Charon";
+const DEFAULT_TTS_VOICE = "voice_3ak2ejf65r04";
 const PREBUILT_STYLE    = "warm, friendly, personable morning radio weather announcer with relaxed conversational pacing";
 // Cost guard — briefs run ~450–800 chars, so this should never bite unless
 // something upstream breaks.
