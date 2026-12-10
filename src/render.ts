@@ -16,6 +16,7 @@ import { LOCATIONS } from "./locations";
 import { state, setActiveLocation, setActiveView, setActiveChartVar, setActiveHourlyVar, setActiveTomerView, updateBrief } from "./store";
 import { fetchBrief } from "./shared/brief";
 import { fetchRadio } from "./shared/radio";
+import { initCamsSection, activateCams } from "./cams";
 import {
   skeletonCard,
   renderAlerts,
@@ -29,20 +30,25 @@ import {
   renderTomer,
 } from "./shared/cards";
 
+// V1-only top-level mode: either viewing a weather location tab or the Cams tab.
+// Kept local to V1 so src/shared/ and the V2 (/shared) page remain untouched.
+let activeMode: "weather" | "cams" = "weather";
+
 // ---------------------------------------------------------------------------
 // renderShell — called once. Writes the static HTML skeleton into #app and
-// attaches event listeners for the location tabs and hourly/7-day toggle.
-// The two-tab layout is a personal-page concern and lives here, not in the
+// attaches event listeners for the location/cams tabs and hourly/7-day toggle.
+// The tab bar layout is a personal-page concern and lives here, not in the
 // shared renderers.
 // ---------------------------------------------------------------------------
 export function renderShell(): void {
   const app = document.querySelector<HTMLDivElement>("#app")!;
+  app.setAttribute("data-mode", activeMode);
 
   app.innerHTML = `
     <div class="sticky-nav">
       <header class="app-header">
         <span class="app-title">Weather</span>
-        <nav class="tab-bar" role="tablist" aria-label="Location">
+        <nav class="tab-bar" role="tablist" aria-label="Location and cameras">
           ${LOCATIONS.map((loc, i) => `
             <button
               class="tab${i === 0 ? " tab--active" : ""}"
@@ -51,6 +57,12 @@ export function renderShell(): void {
               data-loc-index="${i}"
             >${loc.label}</button>
           `).join("")}
+          <button
+            class="tab"
+            role="tab"
+            aria-selected="false"
+            data-tab="cams"
+          >Cams</button>
         </nav>
       </header>
 
@@ -81,11 +93,23 @@ export function renderShell(): void {
         <div id="tomer-region">${skeletonCard()}</div>
       </div>
     </main>
+
+    <section id="cams-region" class="cams-section" aria-label="Snow Stake Cameras"></section>
   `;
 
-  // Location tab clicks → update active location in state
+  // Mount static Cams skeleton & lightbox once (no images fetched until tab click)
+  initCamsSection();
+
+  // Tab clicks → switch between Home/Frisco weather locations and Cams
   app.querySelectorAll<HTMLButtonElement>(".tab").forEach((btn) => {
     btn.addEventListener("click", () => {
+      if (btn.dataset.tab === "cams") {
+        activeMode = "cams";
+        renderAll();
+        activateCams();
+        return;
+      }
+      activeMode = "weather";
       const idx = parseInt(btn.dataset.locIndex ?? "0", 10) as 0 | 1;
       setActiveLocation(idx);
     });
@@ -107,9 +131,15 @@ export function renderAll(): void {
   const loc = LOCATIONS[state.activeLocation];
   const weather = state.weather[loc.id];
 
+  // Sync V1 page mode (weather vs. cams)
+  const app = document.querySelector<HTMLDivElement>("#app");
+  if (app) app.setAttribute("data-mode", activeMode);
+
   // Sync tab active styling
-  document.querySelectorAll<HTMLButtonElement>(".tab").forEach((btn, i) => {
-    const active = i === state.activeLocation;
+  document.querySelectorAll<HTMLButtonElement>(".tab").forEach((btn) => {
+    const active = btn.dataset.tab === "cams"
+      ? activeMode === "cams"
+      : activeMode === "weather" && parseInt(btn.dataset.locIndex ?? "-1", 10) === state.activeLocation;
     btn.classList.toggle("tab--active", active);
     btn.setAttribute("aria-selected", String(active));
   });

@@ -69,10 +69,10 @@ All keys live in Vercel environment variables (runtime) and in `.env` (local dev
 |---|---|
 | `PURPLEAIR_API_KEY` | `api/air-quality.ts` |
 | `AIRNOW_API_KEY` | `api/air-quality.ts` |
-| `YOUTUBE_API_KEY` | `api/tomer.ts`, `api/brief.ts` |
+| `YOUTUBE_API_KEY` | `api/tomer.ts`, `api/brief.ts`, `api/steamboat-cam.ts` |
 | `GEMINI_API_KEY` | `api/tomer.ts`, `api/brief.ts`, `api/radio.ts` (covered by Google AI Pro monthly API credits) |
 | `GEMINI_TTS_VOICE` *(optional)* | `api/radio.ts` (override voice ID or prebuilt Gemini 3.8 TTS voice name; defaults to owner's custom AI Studio Voice Design persona `"voice_3ak2ejf65r04"`) |
-| `BLOB_READ_WRITE_TOKEN` | `api/tomer.ts`, `api/brief.ts`, `api/radio.ts` (Vercel Blob cache) |
+| `BLOB_READ_WRITE_TOKEN` | `api/tomer.ts`, `api/brief.ts`, `api/radio.ts`, `api/steamboat-cam.ts` (Vercel Blob cache) |
 
 (`ANTHROPIC_API_KEY` and `ELEVENLABS_API_KEY` are no longer referenced by code on the Gemini-consolidated build — keep in Vercel for one week post-merge as a rollback parachute, then delete.)
 
@@ -208,6 +208,14 @@ A **"🎙 Radio" button on the V1 Consensus Brief card** that reads the current 
 **Deployment gotcha discovered during verification:** `BLOB_READ_WRITE_TOKEN` was originally provisioned via the Blob store connection for **Production only** — preview deploys couldn't see it, which hard-fails `/api/radio` (the brief card masks this because it regenerates without cache). Owner added the token for Preview in the Vercel dashboard on 2026-07-12. If a future preview shows the radio button as "Unavailable", check `https://<preview-url>/api/radio` for the error message first.
 
 As-built shape: generation is **on-click only**; `api/radio.ts` reads the *cached brief from Blob* server-side (never accepts text from the client — abuse guard); WAV audio files (`audio/wav`) are cached in Vercel Blob keyed to a SHA-256 hash of `TTS_MODEL|voiceId|speech` (`radio-home-{hash}.wav`), stale ones deleted, `Cache-Control: no-store` on the endpoint; frontend fetch layer `src/shared/radio.ts`; button added via an optional `onRadio` param on `renderBrief` that only V1's `src/render.ts` passes — **V2 untouched, verified no radio button and no `/api/radio` calls on `/shared`**. Button states: 🎙 Radio → Generating… → ⏹ Stop → idle; failure shows "Unavailable" briefly and never affects the brief text; if iOS voids the tap gesture during the fetch, the button falls back to "▶ Play" for a synchronous second tap.
+
+## Snow Stake Cameras tab (V1 only, 2026-12-10)
+
+A third **`Cams`** tab in the V1 header bar (`Home | Frisco | Cams`) showing a responsive snapshot grid of six Colorado snow stake cameras: **Keystone** (`cache.snow.com`), **Copper Mountain** (`manage.hdrelay.com` with `watch.hdrelay.io` fallback), **Breckenridge** (`cache.snow.com`), **Arapahoe Basin** (`watch.hdrelay.io`), **Vail** (`player.brownrice.com/snapshot` with `live9.brownrice.com` fallback), and **Steamboat Mid-Mountain** (YouTube Live `maxresdefault_live.jpg`).
+
+- **V1-only:** Lives in `src/cams.ts`, `src/cams.css`, and `src/render.ts` (`activeMode` state); `src/shared/` and V2 (`/shared`) are untouched.
+- **Lazy-loaded & isolated:** Zero camera requests fire at boot — snapshots load only when `Cams` is tapped (and auto-refresh if > 5 minutes old on revisit). Each card handles its own fallbacks and errors independently without affecting other cards. Includes a `↻ Refresh` button, per-card `↗ Live` links to each resort's official cam, and a tap-to-zoom fullscreen lightbox (`#cam-lightbox`).
+- **Steamboat auto-healing (`/api/steamboat-cam`):** Self-contained serverless endpoint (`api/steamboat-cam.ts`) checks if the cached Steamboat Mid-Mountain YouTube Live video ID is still live (1 quota unit, cached 6 hours in `steamboat-cam.json` Blob) and automatically discovers the new stream on `@SteamboatResort` (`UCckNylOqeMamgtEpna8Osuw`) if Steamboat restarts the broadcast.
 
 ## Notes
 - `build-log.md` — detailed record of workstream decisions, bugs encountered, and solutions.

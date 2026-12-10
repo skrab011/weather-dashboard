@@ -1,0 +1,377 @@
+/* =========================================================================
+   Snow Stake Cameras tab (V1 personal page only)
+   Imported only by src/cams.ts so the shared /shared page stays untouched.
+   ========================================================================= */
+
+/* Mode switching on #app — hides weather shell cleanly when Cams is active */
+#app[data-mode="cams"] .view-toggle,
+#app[data-mode="cams"] .content {
+  display: none;
+}
+
+#app[data-mode="weather"] .cams-section {
+  display: none;
+}
+
+.cams-section {
+  flex: 1;
+  padding: 0.75rem 1rem 2rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+/* Toolbar row: section label, last-refreshed timestamp, and Refresh button */
+.cams-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+}
+
+.cams-toolbar-left {
+  display: flex;
+  align-items: baseline;
+  gap: 0.65rem;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.cams-heading {
+  font-size: 0.75rem;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--accent);
+}
+
+.cams-updated {
+  font-size: 0.75rem;
+  color: var(--muted);
+}
+
+.cams-refresh-btn {
+  background: var(--surface-raised);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--fg-secondary);
+  font-size: 0.8rem;
+  padding: 0.3rem 0.7rem;
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s, border-color 0.15s;
+  -webkit-tap-highlight-color: transparent;
+  white-space: nowrap;
+}
+
+.cams-refresh-btn:hover:not(:disabled) {
+  background: var(--accent-dim);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.cams-refresh-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+/* Responsive snapshot grid: 1 col mobile, 2 cols tablet, 3 cols desktop */
+.cams-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 0.75rem;
+}
+
+/* Individual camera card */
+.cam-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.cam-card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.7rem 0.9rem;
+  border-bottom: 1px solid var(--border);
+}
+
+.cam-card-meta {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.05rem;
+}
+
+.cam-resort {
+  font-size: 0.95rem;
+  font-weight: 600;
+  color: var(--fg);
+  line-height: 1.25;
+}
+
+.cam-subtitle {
+  font-size: 0.75rem;
+  color: var(--muted);
+  line-height: 1.25;
+}
+
+.cam-official-link {
+  font-size: 0.75rem;
+  color: var(--fg-secondary);
+  text-decoration: none;
+  padding: 0.2rem 0.5rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-raised);
+  white-space: nowrap;
+  transition: color 0.15s, border-color 0.15s, background 0.15s;
+}
+
+.cam-official-link:hover {
+  color: var(--accent);
+  border-color: var(--accent);
+  background: var(--accent-dim);
+}
+
+/* 16:9 image stage — clickable to open fullscreen zoom lightbox */
+.cam-frame {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  background: #0e1117;
+  overflow: hidden;
+  border: none;
+  padding: 0;
+  display: block;
+  cursor: zoom-in;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.cam-frame--errored {
+  cursor: default;
+}
+
+/* Shimmer layer shown behind the image while loading */
+.cam-skeleton {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    90deg,
+    var(--surface) 25%,
+    var(--surface-raised) 50%,
+    var(--surface) 75%
+  );
+  background-size: 800px 100%;
+  animation: shimmer 1.4s infinite;
+  transition: opacity 0.2s ease;
+}
+
+.cam-frame--loaded .cam-skeleton,
+.cam-frame--errored .cam-skeleton {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.cam-img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  opacity: 0;
+  transition: opacity 0.2s ease;
+}
+
+.cam-frame--loaded .cam-img {
+  opacity: 1;
+}
+
+/* Subtle zoom hint badge on hover (desktop) */
+.cam-zoom-hint {
+  position: absolute;
+  right: 0.55rem;
+  bottom: 0.55rem;
+  font-size: 0.7rem;
+  color: var(--fg);
+  background: rgba(11, 13, 17, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 6px;
+  padding: 0.15rem 0.45rem;
+  opacity: 0;
+  transition: opacity 0.15s ease;
+  pointer-events: none;
+}
+
+.cam-frame--loaded:hover .cam-zoom-hint,
+.cam-frame--loaded:focus-visible .cam-zoom-hint {
+  opacity: 1;
+}
+
+/* Per-card isolated error overlay */
+.cam-error {
+  position: absolute;
+  inset: 0;
+  display: none;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.55rem;
+  padding: 1rem;
+  text-align: center;
+  background: var(--surface);
+}
+
+.cam-frame--errored .cam-error {
+  display: flex;
+}
+
+.cam-error-text {
+  font-size: 0.85rem;
+  color: var(--fg-secondary);
+}
+
+.cam-error-actions {
+  display: flex;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  justify-content: center;
+}
+
+.cam-retry-btn {
+  background: var(--surface-raised);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--fg);
+  font-size: 0.78rem;
+  padding: 0.25rem 0.65rem;
+  cursor: pointer;
+}
+
+.cam-retry-btn:hover {
+  background: var(--accent-dim);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+/* =========================================================================
+   Fullscreen zoom lightbox
+   ========================================================================= */
+.cam-lightbox {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  background: rgba(6, 8, 12, 0.92);
+  backdrop-filter: blur(4px);
+  display: none;
+  flex-direction: column;
+  padding:
+    max(0.75rem, env(safe-area-inset-top))
+    max(0.75rem, env(safe-area-inset-right))
+    max(0.75rem, env(safe-area-inset-bottom))
+    max(0.75rem, env(safe-area-inset-left));
+}
+
+.cam-lightbox--open {
+  display: flex;
+}
+
+.cam-lightbox-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.25rem 0.25rem 0.75rem;
+  max-width: 1400px;
+  width: 100%;
+  margin: 0 auto;
+}
+
+.cam-lightbox-title-wrap {
+  min-width: 0;
+}
+
+.cam-lightbox-title {
+  font-size: 1rem;
+  font-weight: 600;
+  color: var(--fg);
+}
+
+.cam-lightbox-sub {
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+
+.cam-lightbox-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  flex-shrink: 0;
+}
+
+.cam-lightbox-close {
+  background: var(--surface-raised);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--fg);
+  font-size: 0.9rem;
+  line-height: 1;
+  padding: 0.35rem 0.65rem;
+  cursor: pointer;
+}
+
+.cam-lightbox-close:hover {
+  background: var(--accent-dim);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.cam-lightbox-stage {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: auto;
+  touch-action: pinch-zoom pan-x pan-y;
+}
+
+.cam-lightbox-img {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  display: block;
+}
+
+/* =========================================================================
+   Responsive grid breakpoints
+   ========================================================================= */
+@media (min-width: 680px) {
+  .cams-grid {
+    grid-template-columns: repeat(2, 1fr);
+    gap: 1rem;
+  }
+}
+
+@media (min-width: 960px) {
+  .cams-section {
+    max-width: 1600px;
+    margin: 0 auto;
+    width: 100%;
+    padding: 1rem 1.5rem 2rem;
+    gap: 1rem;
+  }
+}
+
+@media (min-width: 1200px) {
+  .cams-grid {
+    grid-template-columns: repeat(3, 1fr);
+  }
+}
