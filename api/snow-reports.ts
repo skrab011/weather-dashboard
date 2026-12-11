@@ -1,15 +1,16 @@
 // ---------------------------------------------------------------------------
-// /api/snow-reports — Fetches 24-hour snowfall totals (inches) for the six
-// Colorado resorts shown on the V1 Snow Stake Cameras tab.
+// /api/snow-reports — Fetches 24-hour snowfall totals (inches) and resort
+// report timestamps for the six Colorado resorts shown on the V1 Cams tab.
 //
 // Sources (all run in parallel with full failure isolation):
 //   - Copper Mountain: official public JSON API (api.coppercolorado.com)
 //   - Steamboat & Arapahoe Basin: Alterra MtnPowder JSON feed (mtnpowder.com),
-//     with per-resort fallbacks (mtnpowder ?resortId=6 / arapahoebasin.com HTML)
+//     using SnowReport.LastUpdate (not the top-level feed tick) with per-resort
+//     fallbacks (mtnpowder ?resortId=6 / arapahoebasin.com HTML)
 //   - Keystone, Breckenridge, Vail: OnTheSnow structured snow-report payload
 //     (Vail Resorts' own pages block cloud-server IPs via WAF/Akamai)
 //
-// Caching: 30-minute Vercel CDN cache (`s-maxage=1800`), bypassed on `?force=1`.
+// Caching: 15-minute Vercel CDN cache (`s-maxage=900`), bypassed on `?force=1`.
 // Self-contained single file — Vercel cannot bundle inter-api imports.
 // ---------------------------------------------------------------------------
 
@@ -24,6 +25,9 @@ type CamId = "keystone" | "copper" | "breck" | "abasin" | "vail" | "steamboat";
 
 interface ResortSnowReport {
   snow24hIn: number | null;
+  reportDate: string | null; // YYYY-MM-DD in America/Denver (Mountain Time)
+  updatedAt: string | null;  // ISO-8601 timestamp when available
+  isStale: boolean;
   source: string;
 }
 
@@ -31,6 +35,30 @@ const FETCH_HEADERS = {
   "User-Agent": "weather-dashboard/1.0",
   Accept: "application/json,text/html,*/*",
 };
+
+const MT_DATE_FMT = new Intl.DateTimeFormat("en-CA", {
+  timeZone: "America/Denver",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+});
+
+function formatMountainDate(d: Date): string | null {
+  if (Number.isNaN(d.getTime())) return null;
+  return MT_DATE_FMT.format(d); // YYYY-MM-DD
+}
+
+function normalizeIsoTimestamp(raw: unknown): { updatedAt: string | null; reportDate: string | null } {
+  if (typeof raw !== "string" || !raw.trim()) {
+    return { updatedAt: null, reportDate: null };
+  }
+  // Normalize offsets without colon like "-0700" → "-07:00"
+  const normalized = raw.trim().replace(/([+-]\d{2})(\d{2})$/, "$1:$2");
+  const d = new Date(normalized);
+  const reportDate = formatMountainDate(d);
+  if (!reportDate) return { updatedAt: null, reportDate: null };
+  return { updatedAt: d.toISOString(), reportDate };
+}
 
 function parseWholeInches(val: unknown): number | null {
   if (typeof val === "number" && Number.isFinite(val) && val >= 0) {
@@ -45,10 +73,26 @@ function parseWholeInches(val: unknown): number | null {
   return null;
 }
 
+function makeReport(
+  snow24hIn: number | null,
+  reportDate: string | null,
+  updatedAt: string | null,
+  source: string,
+  todayMt: string,
+): ResortSnowReport {
+  return {
+    snow24hIn,
+    reportDate,
+    updatedAt,
+    isStale: Boolean(reportDate && reportDate < todayMt),
+    source,
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Copper Mountain — official public JSON API
 // ---------------------------------------------------------------------------
-async function fetchCopperSnow(): Promise<ResortSnowReport> {
+async function fetchCopperSnow(todayMt: string): Promise<ResortSnowReport> {
   const res = await fetch("https://api.coppercolorado.com/api/v1/dor/drupal/snow-reports", {
     headers: FETCH_HEADERS,
     signal: AbortSignal.timeout(8_000),
@@ -57,11 +101,29 @@ async function fetchCopperSnow(): Promise<ResortSnowReport> {
 
   const list = (await res.json()) as Array<{
     amount?: number | string;
+    date?: string;
+    updated?: number;
     computed?: { "24_hour"?: number | string };
   }>;
   const latest = list?.[0];
   const inches = parseWholeInches(latest?.computed?.["24_hour"] ?? latest?.amount);
-  return { snow24hIn: inches, source: "copper-api" };
+
+  // `date` is Colorado local time ("YYYY-MM-DD HH:MM:SS"); `updated` is epoch seconds.
+  const localDateMatch = typeof latest?.date === "string"
+    ? latest.date.match(/^(\d{4}-\d{2}-\d{2})/)
+    : null;
+  let updatedAt: string | null = null;
+  let reportDate: string | null = localDateMatch?.[1] ?? null;
+
+  if (typeof latest?.updated === "number" && Number.isFinite(latest.updated)) {
+    const d = new Date(latest.updated * 1000);
+    if (!Number.isNaN(d.getTime())) {
+      updatedAt = d.toISOString();
+      if (!reportDate) reportDate = formatMountainDate(d);
+    }
+  }
+
+  return makeReport(inches, reportDate, updatedAt, "copper-api", todayMt);
 }
 
 // ---------------------------------------------------------------------------
@@ -70,30 +132,34 @@ async function fetchCopperSnow(): Promise<ResortSnowReport> {
 interface MtnPowderResort {
   Name?: string;
   SnowReport?: {
+    LastUpdate?: string;
     MidMountainArea?: { Last24HoursIn?: string | number };
     BaseArea?: { Last24HoursIn?: string | number };
     SummitArea?: { Last24HoursIn?: string | number };
   };
 }
 
-function extractMtnPowderInches(resort: MtnPowderResort | undefined): number | null {
+function extractMtnPowder(
+  resort: MtnPowderResort | undefined,
+  source: string,
+  todayMt: string,
+): ResortSnowReport {
   const sr = resort?.SnowReport;
-  if (!sr) return null;
-  return (
+  if (!sr) return makeReport(null, null, null, source, todayMt);
+  const inches =
     parseWholeInches(sr.MidMountainArea?.Last24HoursIn) ??
     parseWholeInches(sr.BaseArea?.Last24HoursIn) ??
-    parseWholeInches(sr.SummitArea?.Last24HoursIn)
-  );
+    parseWholeInches(sr.SummitArea?.Last24HoursIn);
+  const { updatedAt, reportDate } = normalizeIsoTimestamp(sr.LastUpdate);
+  return makeReport(inches, reportDate, updatedAt, source, todayMt);
 }
 
-async function fetchAlterraSnow(): Promise<{
+async function fetchAlterraSnow(todayMt: string): Promise<{
   steamboat: ResortSnowReport;
   abasin: ResortSnowReport;
 }> {
-  let steamboatIn: number | null = null;
-  let abasinIn: number | null = null;
-  let steamboatSrc = "mtnpowder";
-  let abasinSrc = "mtnpowder";
+  let steamboat = makeReport(null, null, null, "mtnpowder", todayMt);
+  let abasin = makeReport(null, null, null, "mtnpowder", todayMt);
 
   try {
     const res = await fetch("https://mtnpowder.com/feed/", {
@@ -103,15 +169,23 @@ async function fetchAlterraSnow(): Promise<{
     if (res.ok) {
       const json = (await res.json()) as { Resorts?: MtnPowderResort[] };
       const resorts = json.Resorts ?? [];
-      steamboatIn = extractMtnPowderInches(resorts.find((r) => r.Name === "Steamboat"));
-      abasinIn = extractMtnPowderInches(resorts.find((r) => r.Name === "Arapahoe Basin"));
+      steamboat = extractMtnPowder(
+        resorts.find((r) => r.Name === "Steamboat"),
+        "mtnpowder",
+        todayMt,
+      );
+      abasin = extractMtnPowder(
+        resorts.find((r) => r.Name === "Arapahoe Basin"),
+        "mtnpowder",
+        todayMt,
+      );
     }
   } catch {
     /* fall through to per-resort fallbacks below */
   }
 
   // Fallback for Steamboat: single-resort MtnPowder endpoint
-  if (steamboatIn === null) {
+  if (steamboat.snow24hIn === null) {
     try {
       const res = await fetch("https://mtnpowder.com/feed?resortId=6", {
         headers: FETCH_HEADERS,
@@ -119,8 +193,7 @@ async function fetchAlterraSnow(): Promise<{
       });
       if (res.ok) {
         const resort = (await res.json()) as MtnPowderResort;
-        steamboatIn = extractMtnPowderInches(resort);
-        steamboatSrc = "mtnpowder-id";
+        steamboat = extractMtnPowder(resort, "mtnpowder-id", todayMt);
       }
     } catch {
       /* non-fatal */
@@ -128,7 +201,7 @@ async function fetchAlterraSnow(): Promise<{
   }
 
   // Fallback for A-Basin: direct HTML header chip on arapahoebasin.com/snow-report/
-  if (abasinIn === null) {
+  if (abasin.snow24hIn === null) {
     try {
       const res = await fetch("https://www.arapahoebasin.com/snow-report/", {
         headers: FETCH_HEADERS,
@@ -138,8 +211,7 @@ async function fetchAlterraSnow(): Promise<{
         const html = await res.text();
         const m = html.match(/<b>(\d+(?:\.\d+)?)(?:&quot;|")<\/b>\s*<span>\s*24h snow\s*<\/span>/i);
         if (m) {
-          abasinIn = parseWholeInches(m[1]);
-          abasinSrc = "abasin-html";
+          abasin = makeReport(parseWholeInches(m[1]), null, null, "abasin-html", todayMt);
         }
       }
     } catch {
@@ -147,16 +219,13 @@ async function fetchAlterraSnow(): Promise<{
     }
   }
 
-  return {
-    steamboat: { snow24hIn: steamboatIn, source: steamboatSrc },
-    abasin: { snow24hIn: abasinIn, source: abasinSrc },
-  };
+  return { steamboat, abasin };
 }
 
 // ---------------------------------------------------------------------------
 // Keystone, Breckenridge, Vail — OnTheSnow structured snow-report block
 // ---------------------------------------------------------------------------
-async function fetchOnTheSnow(slug: string): Promise<ResortSnowReport> {
+async function fetchOnTheSnow(slug: string, todayMt: string): Promise<ResortSnowReport> {
   const res = await fetch(`https://www.onthesnow.com/colorado/${slug}/skireport`, {
     headers: FETCH_HEADERS,
     signal: AbortSignal.timeout(8_000),
@@ -164,19 +233,27 @@ async function fetchOnTheSnow(slug: string): Promise<ResortSnowReport> {
   if (!res.ok) throw new Error(`OnTheSnow ${slug} HTTP ${res.status}`);
 
   const html = await res.text();
+
   // First snow metrics object in the Next.js RSC payload always belongs to the
   // page's primary resort (subsequent matches are nearby resorts).
   const match = html.match(
     /\\?"base\\?":[^,]+,\\?"middle\\?":[^,]+,\\?"summit\\?":[^,]+,\\?"last24\\?":([^,}\]]+),\\?"last48\\?":/,
   );
-  if (!match) return { snow24hIn: null, source: "onthesnow" };
+
+  // First `updatedAt` ISO timestamp belongs to the primary resort's report.
+  const updatedMatch = html.match(/\\?"updatedAt\\?":\\?"([^"\\]+)\\?"/);
+  const { updatedAt, reportDate } = normalizeIsoTimestamp(updatedMatch?.[1]);
+
+  if (!match) return makeReport(null, reportDate, updatedAt, "onthesnow", todayMt);
 
   const raw = match[1].trim();
-  if (raw === "null") return { snow24hIn: null, source: "onthesnow" };
+  if (raw === "null") return makeReport(null, reportDate, updatedAt, "onthesnow", todayMt);
 
   const cm = Number(raw);
-  if (!Number.isFinite(cm) || cm < 0) return { snow24hIn: null, source: "onthesnow" };
-  return { snow24hIn: Math.round(cm / 2.54), source: "onthesnow" };
+  if (!Number.isFinite(cm) || cm < 0) {
+    return makeReport(null, reportDate, updatedAt, "onthesnow", todayMt);
+  }
+  return makeReport(Math.round(cm / 2.54), reportDate, updatedAt, "onthesnow", todayMt);
 }
 
 export default async function handler(req: Req, res: Res): Promise<void> {
@@ -187,16 +264,17 @@ export default async function handler(req: Req, res: Res): Promise<void> {
 
   const rawForce = req.query?.force;
   const force = rawForce === "1" || rawForce === "true";
+  const todayMt = formatMountainDate(new Date()) ?? "";
 
   const [copperRes, alterraRes, keystoneRes, breckRes, vailRes] = await Promise.allSettled([
-    fetchCopperSnow(),
-    fetchAlterraSnow(),
-    fetchOnTheSnow("keystone"),
-    fetchOnTheSnow("breckenridge"),
-    fetchOnTheSnow("vail"),
+    fetchCopperSnow(todayMt),
+    fetchAlterraSnow(todayMt),
+    fetchOnTheSnow("keystone", todayMt),
+    fetchOnTheSnow("breckenridge", todayMt),
+    fetchOnTheSnow("vail", todayMt),
   ]);
 
-  const empty = (source: string): ResortSnowReport => ({ snow24hIn: null, source });
+  const empty = (source: string): ResortSnowReport => makeReport(null, null, null, source, todayMt);
 
   const reports: Record<CamId, ResortSnowReport> = {
     keystone: keystoneRes.status === "fulfilled" ? keystoneRes.value : empty("onthesnow"),
@@ -209,10 +287,11 @@ export default async function handler(req: Req, res: Res): Promise<void> {
 
   res.setHeader(
     "Cache-Control",
-    force ? "no-store" : "public, s-maxage=1800, stale-while-revalidate=600",
+    force ? "no-store" : "public, s-maxage=900, stale-while-revalidate=300",
   );
   res.status(200).json({
     reports,
+    todayMountain: todayMt,
     fetchedAt: new Date().toISOString(),
   });
 }

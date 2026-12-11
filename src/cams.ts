@@ -32,8 +32,16 @@ interface SteamboatCamResponse {
   watchUrl: string;
 }
 
+interface ResortSnowData {
+  snow24hIn: number | null;
+  reportDate?: string | null;
+  updatedAt?: string | null;
+  isStale?: boolean;
+  source?: string;
+}
+
 interface SnowReportsResponse {
-  reports?: Record<string, { snow24hIn: number | null; source?: string }>;
+  reports?: Record<string, ResortSnowData>;
   fetchedAt?: string;
 }
 
@@ -107,8 +115,36 @@ let activeLightboxCamId: string | null = null;
 // Track which fallback URL index each card is currently trying
 const attemptIndex = new Map<string, number>();
 
-// Latest fetched 24-hour snowfall (inches) per resort id
-const snow24hByCam = new Map<string, number | null>();
+// Latest fetched 24-hour snowfall metadata per resort id
+const snowReportByCam = new Map<string, ResortSnowData>();
+
+function todayMountainDate(): string {
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "America/Denver",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(new Date());
+}
+
+function formatReportTooltip(report: ResortSnowData, isStale: boolean): string {
+  const prefix = isStale ? "Not updated today — last report " : "Reported ";
+  if (report.updatedAt) {
+    const d = new Date(report.updatedAt);
+    if (!Number.isNaN(d.getTime())) {
+      const formatted = d.toLocaleString("en-US", {
+        timeZone: "America/Denver",
+        month: "short",
+        day: "numeric",
+        hour: "numeric",
+        minute: "2-digit",
+      });
+      return `${prefix}${formatted} MT`;
+    }
+  }
+  if (report.reportDate) return `${prefix}${report.reportDate}`;
+  return "";
+}
 
 function appendCacheBust(url: string, ts: number): string {
   const sep = url.includes("?") ? "&" : "?";
@@ -131,21 +167,33 @@ function setUpdatedLabel(ts: number): void {
   if (el) el.textContent = `Updated ${formatClockTime(ts)}`;
 }
 
-// Updates a single snow-report pill element (card header or lightbox header).
-function applySnowPill(el: HTMLElement | null, inches: number | null | undefined): void {
+// Updates a single snow-report readout (card header or lightbox header).
+// Re-evaluates Mountain Time date client-side so midnight rollovers immediately
+// flag prior-day reports red even if served from a short CDN cache.
+function applySnowPill(el: HTMLElement | null, report: ResortSnowData | undefined): void {
   if (!el) return;
+  const inches = report?.snow24hIn;
   if (inches == null) {
     el.hidden = true;
     el.textContent = "";
-    el.classList.remove("cam-snow-pill--fresh");
+    el.title = "";
+    el.classList.remove("cam-snow-pill--fresh", "cam-snow-pill--stale");
     return;
   }
+
+  const todayMt = todayMountainDate();
+  const isStale = Boolean(
+    report?.reportDate ? report.reportDate < todayMt : report?.isStale,
+  );
+
   el.textContent = `${inches}"`;
-  el.classList.toggle("cam-snow-pill--fresh", inches > 0);
+  el.classList.toggle("cam-snow-pill--stale", isStale);
+  el.classList.toggle("cam-snow-pill--fresh", !isStale && inches > 0);
+  el.title = report ? formatReportTooltip(report, isStale) : "";
   el.hidden = false;
 }
 
-// Fetches 24-hour snowfall totals for all 6 resorts and populates their pills.
+// Fetches 24-hour snowfall totals for all 6 resorts and populates their readouts.
 // Failures are silent per resort so camera cards always render cleanly.
 async function fetchSnowReports(force = false): Promise<void> {
   try {
@@ -158,20 +206,20 @@ async function fetchSnowReports(force = false): Promise<void> {
     if (!data.reports) return;
 
     for (const cam of SNOW_STAKE_CAMS) {
-      const inches = data.reports[cam.id]?.snow24hIn ?? null;
-      snow24hByCam.set(cam.id, inches);
+      const report = data.reports[cam.id];
+      if (report) snowReportByCam.set(cam.id, report);
       const pill = document.querySelector<HTMLElement>(`.cam-snow-pill[data-cam-snow="${cam.id}"]`);
-      applySnowPill(pill, inches);
+      applySnowPill(pill, report);
     }
 
     if (activeLightboxCamId) {
       applySnowPill(
         document.getElementById("cam-lightbox-snow"),
-        snow24hByCam.get(activeLightboxCamId),
+        snowReportByCam.get(activeLightboxCamId),
       );
     }
   } catch {
-    /* non-fatal — cards simply stay without snow pills */
+    /* non-fatal — cards simply stay without snow totals */
   }
 }
 
@@ -244,7 +292,7 @@ function openLightbox(camId: string): void {
   if (lbTitle) lbTitle.textContent = cam.resort;
   if (lbSub) lbSub.textContent = cam.subtitle;
   if (lbLink) lbLink.href = cam.officialUrl;
-  applySnowPill(document.getElementById("cam-lightbox-snow"), snow24hByCam.get(camId));
+  applySnowPill(document.getElementById("cam-lightbox-snow"), snowReportByCam.get(camId));
 
   lbImg.referrerPolicy = "no-referrer";
   lbImg.alt = `${cam.resort} snow stake camera`;

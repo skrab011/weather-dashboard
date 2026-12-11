@@ -140,6 +140,12 @@
   font-weight: 700;
 }
 
+/* Stale (not yet updated for today's Colorado calendar day): overrides fresh/muted */
+.cam-snow-pill--stale {
+  color: var(--danger);
+  font-weight: 700;
+}
+
 .cam-subtitle {
   font-size: 0.75rem;
   color: var(--muted);
