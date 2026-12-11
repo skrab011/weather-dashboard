@@ -109,8 +109,8 @@
 
 .cam-title-row {
   display: flex;
-  align-items: center;
-  gap: 0.45rem;
+  align-items: baseline;
+  gap: 0.5rem;
   flex-wrap: wrap;
 }
 
@@ -121,18 +121,13 @@
   line-height: 1.25;
 }
 
-/* 24-hour snowfall pill: muted when 0", lavender highlight when > 0" */
+/* 24-hour snowfall readout: plain inline text, muted when 0", lavender when > 0" */
 .cam-snow-pill {
-  display: inline-flex;
-  align-items: center;
-  font-size: 0.72rem;
-  font-weight: 500;
-  line-height: 1;
-  padding: 0.2rem 0.48rem;
-  border-radius: 999px;
-  background: var(--surface-raised);
-  border: 1px solid var(--border);
+  font-size: 1.15rem;
+  font-weight: 600;
+  line-height: 1.15;
   color: var(--muted);
+  font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
 
@@ -141,10 +136,8 @@
 }
 
 .cam-snow-pill--fresh {
-  background: var(--accent-dim);
-  border-color: var(--accent);
   color: var(--accent);
-  font-weight: 600;
+  font-weight: 700;
 }
 
 .cam-subtitle {

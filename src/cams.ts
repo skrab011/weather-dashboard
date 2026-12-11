@@ -140,7 +140,7 @@ function applySnowPill(el: HTMLElement | null, inches: number | null | undefined
     el.classList.remove("cam-snow-pill--fresh");
     return;
   }
-  el.textContent = `${inches}" 24h`;
+  el.textContent = `${inches}"`;
   el.classList.toggle("cam-snow-pill--fresh", inches > 0);
   el.hidden = false;
 }
