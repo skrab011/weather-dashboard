@@ -32,6 +32,11 @@ interface SteamboatCamResponse {
   watchUrl: string;
 }
 
+interface SnowReportsResponse {
+  reports?: Record<string, { snow24hIn: number | null; source?: string }>;
+  fetchedAt?: string;
+}
+
 const STEAMBOAT_DEFAULT_VIDEO_ID = "lKc9xwndUK4";
 const AUTO_REFRESH_STALE_MS = 5 * 60_000; // auto-refresh when revisiting tab after 5 min
 
@@ -102,6 +107,9 @@ let activeLightboxCamId: string | null = null;
 // Track which fallback URL index each card is currently trying
 const attemptIndex = new Map<string, number>();
 
+// Latest fetched 24-hour snowfall (inches) per resort id
+const snow24hByCam = new Map<string, number | null>();
+
 function appendCacheBust(url: string, ts: number): string {
   const sep = url.includes("?") ? "&" : "?";
   return `${url}${sep}t=${ts}`;
@@ -121,6 +129,50 @@ function getCam(id: string): SnowStakeCam | undefined {
 function setUpdatedLabel(ts: number): void {
   const el = document.getElementById("cams-updated");
   if (el) el.textContent = `Updated ${formatClockTime(ts)}`;
+}
+
+// Updates a single snow-report pill element (card header or lightbox header).
+function applySnowPill(el: HTMLElement | null, inches: number | null | undefined): void {
+  if (!el) return;
+  if (inches == null) {
+    el.hidden = true;
+    el.textContent = "";
+    el.classList.remove("cam-snow-pill--fresh");
+    return;
+  }
+  el.textContent = `${inches}" 24h`;
+  el.classList.toggle("cam-snow-pill--fresh", inches > 0);
+  el.hidden = false;
+}
+
+// Fetches 24-hour snowfall totals for all 6 resorts and populates their pills.
+// Failures are silent per resort so camera cards always render cleanly.
+async function fetchSnowReports(force = false): Promise<void> {
+  try {
+    const res = await fetch(force ? "/api/snow-reports?force=1" : "/api/snow-reports", {
+      signal: AbortSignal.timeout(12_000),
+    });
+    if (!res.ok) return;
+
+    const data = (await res.json()) as SnowReportsResponse;
+    if (!data.reports) return;
+
+    for (const cam of SNOW_STAKE_CAMS) {
+      const inches = data.reports[cam.id]?.snow24hIn ?? null;
+      snow24hByCam.set(cam.id, inches);
+      const pill = document.querySelector<HTMLElement>(`.cam-snow-pill[data-cam-snow="${cam.id}"]`);
+      applySnowPill(pill, inches);
+    }
+
+    if (activeLightboxCamId) {
+      applySnowPill(
+        document.getElementById("cam-lightbox-snow"),
+        snow24hByCam.get(activeLightboxCamId),
+      );
+    }
+  } catch {
+    /* non-fatal — cards simply stay without snow pills */
+  }
 }
 
 // Loads a single camera card from its current attempt index with a cache-buster.
@@ -192,6 +244,7 @@ function openLightbox(camId: string): void {
   if (lbTitle) lbTitle.textContent = cam.resort;
   if (lbSub) lbSub.textContent = cam.subtitle;
   if (lbLink) lbLink.href = cam.officialUrl;
+  applySnowPill(document.getElementById("cam-lightbox-snow"), snow24hByCam.get(camId));
 
   lbImg.referrerPolicy = "no-referrer";
   lbImg.alt = `${cam.resort} snow stake camera`;
@@ -235,7 +288,10 @@ export function initCamsSection(): void {
         <article class="cam-card" data-cam-id="${cam.id}">
           <header class="cam-card-header">
             <div class="cam-card-meta">
-              <span class="cam-resort">${cam.resort}</span>
+              <div class="cam-title-row">
+                <span class="cam-resort">${cam.resort}</span>
+                <span class="cam-snow-pill" data-cam-snow="${cam.id}" hidden></span>
+              </div>
               <span class="cam-subtitle">${cam.subtitle}</span>
             </div>
             <a
@@ -292,7 +348,10 @@ export function initCamsSection(): void {
     lightbox.innerHTML = `
       <div class="cam-lightbox-bar">
         <div class="cam-lightbox-title-wrap">
-          <div id="cam-lightbox-title" class="cam-lightbox-title"></div>
+          <div class="cam-title-row">
+            <div id="cam-lightbox-title" class="cam-lightbox-title"></div>
+            <span id="cam-lightbox-snow" class="cam-snow-pill" hidden></span>
+          </div>
           <div id="cam-lightbox-sub" class="cam-lightbox-sub"></div>
         </div>
         <div class="cam-lightbox-actions">
@@ -408,16 +467,16 @@ export function initCamsSection(): void {
     });
   });
 
-  // Global Refresh button
+  // Global Refresh button — forces fresh snow totals too
   document.getElementById("cams-refresh-btn")?.addEventListener("click", () => {
-    refreshCams();
+    refreshCams(true);
   });
 }
 
 // ---------------------------------------------------------------------------
-// refreshCams — reloads all 6 snow stake snapshots with fresh timestamps.
+// refreshCams — reloads all 6 snow stake snapshots and 24-hour snow totals.
 // ---------------------------------------------------------------------------
-export function refreshCams(): void {
+export function refreshCams(force = false): void {
   const ts = Date.now();
   lastRefreshedAt = ts;
   hasLoadedOnce = true;
@@ -428,6 +487,9 @@ export function refreshCams(): void {
   for (const cam of SNOW_STAKE_CAMS) {
     loadCamCard(cam.id, ts, true);
   }
+
+  // Populate 24-hour snowfall pills in parallel (silent fallback if any source fails)
+  fetchSnowReports(force);
 
   // Check Steamboat's live stream ID once in the background; if it changed,
   // swap in the new live thumbnail seamlessly.
