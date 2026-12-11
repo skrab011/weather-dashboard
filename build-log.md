@@ -1073,3 +1073,20 @@ Verify on the live app: ↻ Refresh the brief card to force a fresh generation, 
    - `vercel.json`: `functions["api/*.ts"].maxDuration = 120` (Fluid Compute on Hobby allows up to 300s) so once-daily 20-min video digestion never hits a 10s default timeout.
 
 **Local & live verification:** `npm run build` + strict `tsc --noEmit` across `src/` and all `api/*.ts` endpoints passed cleanly; 14/14 Playwright runtime checks passed across V1 (`/`) and V2 (`/shared`). Owner verified on Vercel preview and merged to `main` 2026-12-10, followed by custom voice `voice_3ak2ejf65r04`.
+
+---
+
+## Radio Forecast — 4-host Mountain Time station lineup (2026-12-11)
+
+**Motivation:** Expand V1's single-voice 🎙 Radio announcer into a 24-hour personal "station lineup" with four distinct hosts across Morning, Afternoon, Evening, and Late Night shifts (Mountain Time / `America/Denver`), each shaping both the written Consensus Brief phrasing on V1 and the spoken Gemini 3.8 Flash TTS delivery via custom Google AI Studio Voice Design personas.
+
+**Decisions locked with owner before build:**
+1. **Voice + written personality (V1 only):** Each shift host flavors the V1 Consensus Brief prose (`api/brief.ts`) while keeping the card text greeting-free and name-free; the spoken radio clip (`api/radio.ts`) prepends each host's signature audio sign-on. `/shared` (V2) keeps the neutral announcer brief and remains radio-free.
+2. **UI unchanged:** The `🎙 Radio` button label and states in `src/shared/cards.ts` remain untouched.
+3. **4-host Mountain Time schedule, custom Voice Design IDs, and spoken sign-ons:**
+   - **Morning (`5:00 AM – 11:59 AM` MT) — Drew** (`voice_5jfyoscrh3tw`): warm, easygoing early-40s Colorado morning-drive host; sign-on *"Rise and shine, it's Drew — hope the coffee's kicking in."*
+   - **Afternoon (`12:00 PM – 4:59 PM` MT) — Hannah** (`voice_3ak2ejf65r04`): breezy, friendly midday mountain local; sign-on *"Good afternoon, Hannah here."*
+   - **Evening (`5:00 PM – 9:59 PM` MT) — Justin** (`voice_mcfuohg90coy`): classic local-TV evening chief meteorologist (modeled after Duluth broadcast meteorology warmth/authority); sign-on *"Good evening, I'm Justin."*
+   - **Late Night (`10:00 PM – 4:59 AM` MT) — A Playa Named Gus** (`voice_kf8pv94fbdzr`): silky nineties quiet-storm after-dark FM DJ (inspired by Dulé Hill's *The Smooth Storm* host in *Psych* S7E12 "Dead Air"); sign-on *"Ohhhh yeah... welcome to the Smooth Storm. I'm your host, A Playa Named Gus."*
+4. **Shift-boundary rollover (`api/brief.ts`):** `consensus-brief.json` now records `shift`, `isFresh()` invalidates V1 briefs across shift boundaries (in addition to the 30-min `BRIEF_MAX_AGE_MS` cap), `?refresh=true` responds with `Cache-Control: no-store`, and normal V1 `Cache-Control` clamps `s-maxage` and `stale-while-revalidate` to `secondsUntilNextShift()` so Vercel's CDN never serves a prior host's brief past `5 AM`, `12 PM`, `5 PM`, or `10 PM` Mountain Time. `TTS_INPUT_CAP` in `api/radio.ts` raised `1500` → `1800` chars to give longer sign-ons generous headroom.
+

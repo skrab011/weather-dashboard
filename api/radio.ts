@@ -3,16 +3,17 @@
 //
 // Reads the cached brief JSON from Vercel Blob (never accepts text from the
 // client — this endpoint is public, and accepting arbitrary text would turn
-// it into a free TTS service on the owner's Gemini API bill). A time-of-day
-// greeting is prepended to the spoken text, and the WAV audio returned by
-// Gemini 3.8 Flash TTS is cached in Blob keyed to a SHA-256 hash of the model
-// ID + voice ID + full spoken text, so audio never goes out of sync with the
-// brief, the greeting, the model, or the configured voice.
+// it into a free TTS service on the owner's Gemini API bill). The active
+// Mountain Time shift host's spoken sign-on is prepended to the brief text,
+// and the WAV audio returned by Gemini 3.8 Flash TTS is cached in Blob keyed
+// to a SHA-256 hash of the model ID + voice ID + full spoken text, so audio
+// never goes out of sync with the brief, the active host, or the voice.
 //
-// Voice selection:
-//   Defaults to the owner's custom Google AI Studio Voice Design persona
-//   (`voice_3ak2ejf65r04`), with optional override via `GEMINI_TTS_VOICE`
-//   environment variable if ever needed.
+// 4-host Mountain Time (America/Denver) station lineup:
+//   Morning    (05:00–11:59) → Drew              (`voice_5jfyoscrh3tw`)
+//   Afternoon  (12:00–16:59) → Hannah            (`voice_3ak2ejf65r04`)
+//   Evening    (17:00–21:59) → Justin            (`voice_mcfuohg90coy`)
+//   Late Night (22:00–04:59) → A Playa Named Gus (`voice_kf8pv94fbdzr`)
 //
 // All logic lives in this single file to avoid inter-api imports which
 // Vercel's bundler does not handle reliably.
@@ -25,18 +26,63 @@ type Req = { method?: string; query?: Record<string, string | string[]> };
 type Res = { status: (c: number) => Res; json: (b: unknown) => void; setHeader: (n: string, v: string) => void };
 
 // ---------------------------------------------------------------------------
-// Constants
+// Constants & 4-host schedule
 // ---------------------------------------------------------------------------
-const TTS_MODEL         = "gemini-3.8-flash-tts";
-const DEFAULT_TTS_VOICE = "voice_3ak2ejf65r04";
-const PREBUILT_STYLE    = "warm, friendly, personable morning radio weather announcer with relaxed conversational pacing";
-// Cost guard — briefs run ~450–800 chars, so this should never bite unless
-// something upstream breaks.
-const TTS_INPUT_CAP     = 1500;
-const BRIEF_BLOB        = "consensus-brief.json";
+const TTS_MODEL     = "gemini-3.8-flash-tts";
+const PREBUILT_STYLE = "warm, friendly, personable radio weather announcer with relaxed conversational pacing";
+// Cost guard — 5–7 sentence briefs + spoken sign-on run ~600–1100 chars, so
+// 1800 chars leaves generous headroom without clipping the closing sentence.
+const TTS_INPUT_CAP = 1800;
+const BRIEF_BLOB    = "consensus-brief.json";
 
-function activeVoiceId(): string {
-  return process.env.GEMINI_TTS_VOICE?.trim() || DEFAULT_TTS_VOICE;
+type RadioShift = "morning" | "afternoon" | "evening" | "late_night";
+
+interface RadioHost {
+  shift: RadioShift;
+  name: string;
+  voiceId: string;
+  signOn: string;
+}
+
+const SHIFT_HOSTS: Record<RadioShift, RadioHost> = {
+  morning: {
+    shift: "morning",
+    name: "Drew",
+    voiceId: "voice_5jfyoscrh3tw",
+    signOn: "Rise and shine, it's Drew — hope the coffee's kicking in.",
+  },
+  afternoon: {
+    shift: "afternoon",
+    name: "Hannah",
+    voiceId: "voice_3ak2ejf65r04",
+    signOn: "Good afternoon, Hannah here.",
+  },
+  evening: {
+    shift: "evening",
+    name: "Justin",
+    voiceId: "voice_mcfuohg90coy",
+    signOn: "Good evening, I'm Justin.",
+  },
+  late_night: {
+    shift: "late_night",
+    name: "A Playa Named Gus",
+    voiceId: "voice_kf8pv94fbdzr",
+    signOn: "Ohhhh yeah... welcome to the Smooth Storm. I'm your host, A Playa Named Gus.",
+  },
+};
+
+function currentShift(now = new Date()): RadioShift {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/Denver",
+    hourCycle: "h23",
+    hour: "2-digit",
+  }).formatToParts(now);
+  const hourStr = parts.find((p) => p.type === "hour")?.value ?? "0";
+  const hour = parseInt(hourStr, 10) % 24;
+  if (hour >= 5 && hour < 12) return "morning";
+  if (hour >= 12 && hour < 17) return "afternoon";
+  if (hour >= 17 && hour < 22) return "evening";
+  return "late_night";
 }
 
 // ---------------------------------------------------------------------------
@@ -55,17 +101,6 @@ function briefBlobName(lat: number, lon: number): string {
 
 function radioPrefix(hasCoords: boolean, lat: number, lon: number): string {
   return hasCoords ? `radio-${lat.toFixed(2)}_${lon.toFixed(2)}-` : "radio-home-";
-}
-
-// ---------------------------------------------------------------------------
-// Time-of-day greeting, prepended to the spoken text (Colorado time).
-// ---------------------------------------------------------------------------
-function timeGreeting(): string {
-  const hourStr = new Intl.DateTimeFormat("en-US", { timeZone: "America/Denver", hour: "numeric", hour12: false }).format(new Date());
-  const hour = parseInt(hourStr, 10);
-  if (hour >= 4 && hour < 12) return "Good morning";
-  if (hour >= 12 && hour < 17) return "Good afternoon";
-  return "Good evening";
 }
 
 // ---------------------------------------------------------------------------
@@ -169,10 +204,11 @@ export default async function handler(req: Req, res: Res): Promise<void> {
       return;
     }
 
-    const voiceId = activeVoiceId();
-    const speech  = `${timeGreeting()}! ${brief.text}`;
-    // Fold model ID + voice ID + spoken text into the hash so provider/model
-    // migrations and GEMINI_TTS_VOICE changes regenerate automatically.
+    const host    = SHIFT_HOSTS[currentShift()];
+    const voiceId = host.voiceId;
+    const speech  = `${host.signOn} ${brief.text}`;
+    // Fold model ID + voice ID + spoken text into the hash so host shift
+    // changes, voice swaps, and new briefs regenerate automatically.
     const hash = createHash("sha256").update(`${TTS_MODEL}|${voiceId}|${speech}`).digest("hex").slice(0, 16);
     const audioName = `${prefix}${hash}.wav`;
 

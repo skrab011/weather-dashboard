@@ -69,8 +69,43 @@ const LOCK_TTL_MS            = 95_000;
 // How old a cached brief may get before a normal page load regenerates it.
 const BRIEF_MAX_AGE_MS = 30 * 60_000; // 30 minutes
 
-function isFresh(cached: BriefResult): boolean {
-  return Date.now() - Date.parse(cached.generatedAt) < BRIEF_MAX_AGE_MS;
+export type RadioShift = "morning" | "afternoon" | "evening" | "late_night";
+
+function mountainClock(now = new Date()): { hour: number; minute: number; second: number } {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/Denver",
+    hourCycle: "h23",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  }).formatToParts(now);
+  const get = (t: string) => parseInt(parts.find((p) => p.type === t)?.value ?? "0", 10);
+  return { hour: get("hour") % 24, minute: get("minute"), second: get("second") };
+}
+
+// V1 personal-page 4-host Mountain Time schedule:
+//   Morning    (05:00–11:59) → Drew
+//   Afternoon  (12:00–16:59) → Hannah
+//   Evening    (17:00–21:59) → Justin
+//   Late Night (22:00–04:59) → A Playa Named Gus
+function currentShift(now = new Date()): RadioShift {
+  const { hour } = mountainClock(now);
+  if (hour >= 5 && hour < 12) return "morning";
+  if (hour >= 12 && hour < 17) return "afternoon";
+  if (hour >= 17 && hour < 22) return "evening";
+  return "late_night";
+}
+
+function secondsUntilNextShift(now = new Date()): number {
+  const { hour, minute, second } = mountainClock(now);
+  const nextHour = hour < 5 ? 5 : hour < 12 ? 12 : hour < 17 ? 17 : hour < 22 ? 22 : 29;
+  return Math.max(1, (nextHour - hour) * 3600 - minute * 60 - second);
+}
+
+function isFresh(cached: BriefResult, expectedShift: RadioShift | null): boolean {
+  if (Date.now() - Date.parse(cached.generatedAt) >= BRIEF_MAX_AGE_MS) return false;
+  if (expectedShift !== null && cached.shift !== expectedShift) return false;
+  return true;
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -93,7 +128,7 @@ function locationBlobName(lat: number, lon: number): string {
 // ---------------------------------------------------------------------------
 // Blob helpers — gracefully skip if BLOB_READ_WRITE_TOKEN is not set
 // ---------------------------------------------------------------------------
-export interface BriefResult { text: string; generatedAt: string }
+export interface BriefResult { text: string; generatedAt: string; shift?: RadioShift }
 
 async function readBlobJson<T>(blobName: string): Promise<T | null> {
   try {
@@ -552,9 +587,43 @@ async function fetchTomerForBrief(geminiKey: string): Promise<string> {
 }
 
 // ---------------------------------------------------------------------------
+// V1 personal-page host personas (by Mountain Time shift).
+// /shared passes shift = null and keeps the neutral announcer prompt untouched.
+// ---------------------------------------------------------------------------
+function shiftPersonaHeader(shift: RadioShift, lat: number, lon: number): string {
+  const coords = `Summit County, Colorado (Silverthorne and Frisco, coordinates ${lat.toFixed(2)}, ${lon.toFixed(2)})`;
+  switch (shift) {
+    case "morning":
+      return `You are Drew, the morning-drive local radio weather host (5 AM to noon shift) for ${coords}. You're in your early forties with an easygoing, neighborly Colorado warmth and a subtle, playful smile in your voice — the trusted regular people listen to as they start their morning. Your summary appears on a forecast card and is read aloud on the air immediately after your spoken sign-on ("Rise and shine, it's Drew — hope the coffee's kicking in."), so write it to be heard, not read like a dry report.
+
+Give a 5–7 sentence spoken forecast in flowing, natural prose in Drew's voice. Open seamlessly into how the morning feels stepping out the door and how today shapes up — without adding a greeting, mentioning coffee again, or introducing yourself by name — then walk the listener through what to expect with relaxed, upbeat morning-drive rhythm and practical mountain framing (layers to grab, ridge winds, pass or slope conditions, and incoming weather).`;
+
+    case "afternoon":
+      return `You are Hannah, the afternoon local radio weather host (noon to 5 PM shift) for ${coords}. You have a breezy, warm, outdoorsy midday presence — like a trail-and-slope-savvy local neighbor checking in mid-afternoon with relaxed, conversational charm. Your summary appears on a forecast card and is read aloud on the air immediately after your spoken sign-on ("Good afternoon, Hannah here."), so write it to be heard, not read like a dry report.
+
+Give a 5–7 sentence spoken forecast in flowing, natural prose in Hannah's voice. Open seamlessly into how midday and afternoon conditions are playing out right now — without adding a greeting or introducing yourself by name — paying natural attention to afternoon sun or clouds, ridge and valley winds, how the evening transition looks, and what's lining up over the next few days.`;
+
+    case "evening":
+      return `You are Justin, the evening broadcast meteorologist (5 PM to 10 PM shift) covering ${coords}. You bring the classic, trusted authority of a longtime local TV evening chief meteorologist paired with earnest, neighborly heartland warmth — steady, reassuring six-o'clock weather-desk polish, genuine enthusiasm when winter storm systems or cold fronts line up, and an occasional good-natured, grounded aside (like reminding folks to bundle up or hunker down when temperatures plunge). Your summary appears on a forecast card and is read aloud on the air immediately after your spoken sign-on ("Good evening, I'm Justin."), so write it to be heard, not read like a dry report.
+
+Give a 5–7 sentence spoken forecast in flowing, natural prose in Justin's voice. Open seamlessly into tonight's setup and overnight lows — without adding a greeting or introducing yourself by name — then walk through the timing and reasoning behind the pattern over the next several days with crisp, approachable evening-weatherman clarity.`;
+
+    case "late_night":
+      return `You are "A Playa Named Gus," the ultra-smooth late-night radio host (10 PM to 5 AM after-dark shift on "The Smooth Storm") covering ${coords}. You channel a silky, velvety nineties quiet-storm slow-jams FM radio DJ — unhurried, melodic pacing, playful theatrical suaveness, and effortless after-dark charm. You may lightly weave in a tasteful touch of smooth late-night DJ flair (such as inviting night owls to "sit back and chillax" or dropping a subtle "you know that's right" at most once when a forecast comes together nicely — keep it natural rather than stuffing catchphrases into every line). Your summary appears on a forecast card and is read aloud on the air immediately after your spoken sign-on ("Ohhhh yeah... welcome to the Smooth Storm. I'm your host, A Playa Named Gus."), so write it to be heard, not read like a dry report.
+
+Give a 5–7 sentence spoken forecast in flowing, natural prose in Gus's smooth after-dark voice. Open seamlessly into the quiet late-night mountain atmosphere and overnight temperatures — without adding a greeting, repeating "Smooth Storm," or re-introducing yourself by name — then glide smoothly through tomorrow and the upcoming pattern, keeping every meteorological detail, storm window, and model comparison completely accurate while delivering it like a cool midnight ride.`;
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Generate brief via Gemini 4 Hydrogen
 // ---------------------------------------------------------------------------
-async function generateBrief(lat: number, lon: number, inColorado: boolean): Promise<BriefResult> {
+async function generateBrief(
+  lat: number,
+  lon: number,
+  inColorado: boolean,
+  shift: RadioShift | null,
+): Promise<BriefResult> {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) throw new Error("GEMINI_API_KEY is not set");
 
@@ -578,14 +647,18 @@ async function generateBrief(lat: number, lon: number, inColorado: boolean): Pro
     gfsPromise,
   ]);
 
+  const coHeader = shift
+    ? shiftPersonaHeader(shift, lat, lon)
+    : `You are a warm, personable radio weather announcer for a Colorado location (coordinates ${lat.toFixed(2)}, ${lon.toFixed(2)}). Your summary is read aloud on the air, so write it to be heard, not read on a page.
+
+Give a 5–7 sentence spoken forecast in flowing, natural prose with a friendly on-air personality. Open with an easy conversational lead-in, then walk the listener through what to expect.`;
+
   // co=true  → NWS + CAIC + Chris Tomer consensus brief (Colorado locations)
   // co=false → NWS-only forecast brief (non-Colorado locations — Tomer excluded)
   const prompt = caic
-    ? `You are a warm, personable radio weather announcer for a Colorado location (coordinates ${lat.toFixed(2)}, ${lon.toFixed(2)}). Your summary is read aloud on the air, so write it to be heard, not read on a page.
+    ? `${coHeader} Focus on where the forecasts (NWS, CAIC, Meteorologist Chris Tomer's video analysis when recent and relevant to this location's terrain, and the ECMWF and GFS models) agree, and call out any meaningful disagreement — for example if a model runs notably warmer or colder, or times a storm differently. Phrase raw data model differences naturally ("the models are split on…", "there's still some question about…") rather than reciting feed acronyms like a table, though you may naturally credit Chris Tomer by name on occasion when sharing a specific storm-timing insight, snow outlook, or pattern call from his video analysis so the listener knows where that perspective comes from. Use the NWS forecaster discussion for reasoning and timing, translating any technical terms (e.g. "shortwave trough", "h5 ridging", "CAA") into plain language, and translate numbers into practical terms ("breezy this afternoon", "highs in the twenties").
 
-Give a 5–7 sentence spoken forecast in flowing, natural prose with a friendly on-air personality. Open with an easy conversational lead-in, then walk the listener through what to expect. Focus on where the forecasts (NWS, CAIC, Meteorologist Chris Tomer's video analysis when recent and relevant to this location's terrain, and the ECMWF and GFS models) agree, and call out any meaningful disagreement — for example if a model runs notably warmer or colder, or times a storm differently. Phrase raw data model differences naturally ("the models are split on…", "there's still some question about…") rather than reciting feed acronyms like a table, though you may naturally credit Chris Tomer by name on occasion when sharing a specific storm-timing insight, snow outlook, or pattern call from his video analysis so the listener knows where that perspective comes from. Use the NWS forecaster discussion for reasoning and timing, translating any technical terms (e.g. "shortwave trough", "h5 ridging", "CAA") into plain language, and translate numbers into practical terms ("breezy this afternoon", "highs in the twenties").
-
-Write for the ear: smooth spoken transitions between ideas, an easy conversational rhythm, and a little friendly warmth. Do not use symbols, abbreviations, bullet points, parentheticals, or markdown — spell things out the way you'd say them aloud (for example, write "degrees" or omit it naturally rather than using °F, and spell out "Interstate seventy" if mentioned). Do not add a greeting such as "good morning" (one is added automatically before your text). Flowing prose only.
+Write for the ear: smooth spoken transitions between ideas and an easy conversational rhythm that fits your on-air persona. Do not use symbols, abbreviations, bullet points, parentheticals, or markdown — spell things out the way you'd say them aloud (for example, write "degrees" or omit it naturally rather than using °F, and spell out "Interstate seventy" if mentioned). Do not add a greeting such as "good morning" or "good evening" and do not introduce yourself by name (a spoken sign-on is added automatically before your text). Flowing prose only.
 
 NWS ACTIVE ALERTS:
 ${nws.alerts}
@@ -651,21 +724,32 @@ ${gfs}`;
   const text = interaction.output_text?.trim() ?? "";
   if (!text) throw new Error(`Empty response from Gemini (${interaction.status})`);
 
-  return { text, generatedAt: new Date().toISOString() };
+  return { text, generatedAt: new Date().toISOString(), ...(shift ? { shift } : {}) };
 }
 
 // ---------------------------------------------------------------------------
 // Handler
 // ---------------------------------------------------------------------------
 export default async function handler(req: Req, res: Res): Promise<void> {
-  res.setHeader("Cache-Control", "public, s-maxage=600, stale-while-revalidate=1800");
-
   const wantsRefresh = req.query?.["refresh"] === "true";
 
   // Parse location params — no params = V1 personal-page path (home coords, consensus-brief.json)
   const latParam = req.query?.lat ? parseFloat(String(req.query.lat)) : null;
   const lonParam = req.query?.lon ? parseFloat(String(req.query.lon)) : null;
   const hasCoords = latParam !== null && lonParam !== null && !isNaN(latParam) && !isNaN(lonParam);
+
+  if (wantsRefresh) {
+    res.setHeader("Cache-Control", "no-store");
+  } else if (hasCoords) {
+    res.setHeader("Cache-Control", "public, s-maxage=600, stale-while-revalidate=1800");
+  } else {
+    // Clamp V1 CDN lifetime so edge-cached responses never cross a host shift
+    // boundary (5 AM, 12 PM, 5 PM, 10 PM Mountain Time).
+    const secsLeft = secondsUntilNextShift();
+    const sMaxAge  = Math.min(600, secsLeft);
+    const swr      = secsLeft <= 2400 ? Math.max(0, secsLeft - sMaxAge) : 1800;
+    res.setHeader("Cache-Control", `public, s-maxage=${sMaxAge}, stale-while-revalidate=${swr}`);
+  }
 
   if (hasCoords && !isInUSBbox(latParam!, lonParam!)) {
     res.status(400).json({ error: "Coordinates must be valid numbers within the US bounding box" });
@@ -676,13 +760,14 @@ export default async function handler(req: Req, res: Res): Promise<void> {
   const lon         = hasCoords ? lonParam!  : BRIEF_LON;
   const inColorado  = hasCoords ? (String(req.query?.co ?? "true") !== "false") : true;
   const blobName    = hasCoords ? locationBlobName(lat, lon) : BLOB_NAME;
+  const activeShift = hasCoords ? null : currentShift();
 
   try {
     if (!wantsRefresh) {
       const cached = await readCached(blobName);
-      if (cached && isFresh(cached)) { res.status(200).json({ ...cached, error: null }); return; }
+      if (cached && isFresh(cached, activeShift)) { res.status(200).json({ ...cached, error: null }); return; }
     }
-    const result = await generateBrief(lat, lon, inColorado);
+    const result = await generateBrief(lat, lon, inColorado, activeShift);
     await writeCached(blobName, result);
     res.status(200).json({ ...result, error: null });
   } catch (err) {
