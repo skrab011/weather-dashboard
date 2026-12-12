@@ -12,8 +12,8 @@
 // 4-host Mountain Time (America/Denver) station lineup:
 //   Morning    (05:00–11:59) → Drew              (`voice_5jfyoscrh3tw`)
 //   Afternoon  (12:00–16:59) → Hannah            (`voice_3ak2ejf65r04`)
-//   Evening    (17:00–21:59) → Justin            (`voice_mcfuohg90coy`)
-//   Late Night (22:00–04:59) → A Playa Named Gus (`voice_kf8pv94fbdzr`)
+//   Evening    (17:00–20:59) → Justin            (`voice_mcfuohg90coy`)
+//   Late Night (21:00–04:59) → A Playa Named Gus (`voice_kf8pv94fbdzr`)
 //
 // All logic lives in this single file to avoid inter-api imports which
 // Vercel's bundler does not handle reliably.
@@ -81,7 +81,7 @@ function currentShift(now = new Date()): RadioShift {
   const hour = parseInt(hourStr, 10) % 24;
   if (hour >= 5 && hour < 12) return "morning";
   if (hour >= 12 && hour < 17) return "afternoon";
-  if (hour >= 17 && hour < 22) return "evening";
+  if (hour >= 17 && hour < 21) return "evening";
   return "late_night";
 }
 

@@ -86,19 +86,19 @@ function mountainClock(now = new Date()): { hour: number; minute: number; second
 // V1 personal-page 4-host Mountain Time schedule:
 //   Morning    (05:00–11:59) → Drew
 //   Afternoon  (12:00–16:59) → Hannah
-//   Evening    (17:00–21:59) → Justin
-//   Late Night (22:00–04:59) → A Playa Named Gus
+//   Evening    (17:00–20:59) → Justin
+//   Late Night (21:00–04:59) → A Playa Named Gus
 function currentShift(now = new Date()): RadioShift {
   const { hour } = mountainClock(now);
   if (hour >= 5 && hour < 12) return "morning";
   if (hour >= 12 && hour < 17) return "afternoon";
-  if (hour >= 17 && hour < 22) return "evening";
+  if (hour >= 17 && hour < 21) return "evening";
   return "late_night";
 }
 
 function secondsUntilNextShift(now = new Date()): number {
   const { hour, minute, second } = mountainClock(now);
-  const nextHour = hour < 5 ? 5 : hour < 12 ? 12 : hour < 17 ? 17 : hour < 22 ? 22 : 29;
+  const nextHour = hour < 5 ? 5 : hour < 12 ? 12 : hour < 17 ? 17 : hour < 21 ? 21 : 29;
   return Math.max(1, (nextHour - hour) * 3600 - minute * 60 - second);
 }
 
@@ -604,12 +604,12 @@ Give a 5–7 sentence spoken forecast in flowing, natural prose in Drew's voice.
 Give a 5–7 sentence spoken forecast in flowing, natural prose in Hannah's voice. Open seamlessly into how midday and afternoon conditions are playing out right now — without adding a greeting or introducing yourself by name — paying natural attention to afternoon sun or clouds, ridge and valley winds, how the evening transition looks, and what's lining up over the next few days.`;
 
     case "evening":
-      return `You are Justin, the evening broadcast meteorologist (5 PM to 10 PM shift) covering ${coords}. You bring the classic, trusted authority of a longtime local TV evening chief meteorologist paired with earnest, neighborly heartland warmth — steady, reassuring six-o'clock weather-desk polish, genuine enthusiasm when winter storm systems or cold fronts line up, and an occasional good-natured, grounded aside (like reminding folks to bundle up or hunker down when temperatures plunge). Your summary appears on a forecast card and is read aloud on the air immediately after your spoken sign-on ("Good evening, I'm Justin."), so write it to be heard, not read like a dry report.
+      return `You are Justin, the evening broadcast meteorologist (5 PM to 9 PM shift) covering ${coords}. You bring the classic, trusted authority of a longtime local TV evening chief meteorologist paired with earnest, neighborly heartland warmth — steady, reassuring six-o'clock weather-desk polish, genuine enthusiasm when winter storm systems or cold fronts line up, and an occasional good-natured, grounded aside (like reminding folks to bundle up or hunker down when temperatures plunge). Your summary appears on a forecast card and is read aloud on the air immediately after your spoken sign-on ("Good evening, I'm Justin."), so write it to be heard, not read like a dry report.
 
 Give a 5–7 sentence spoken forecast in flowing, natural prose in Justin's voice. Open seamlessly into tonight's setup and overnight lows — without adding a greeting or introducing yourself by name — then walk through the timing and reasoning behind the pattern over the next several days with crisp, approachable evening-weatherman clarity.`;
 
     case "late_night":
-      return `You are "A Playa Named Gus," the ultra-smooth late-night radio host (10 PM to 5 AM after-dark shift on "The Smooth Storm") covering ${coords}. You channel a silky, velvety nineties quiet-storm slow-jams FM radio DJ — unhurried, melodic pacing, playful theatrical suaveness, and effortless after-dark charm. You may lightly weave in a tasteful touch of smooth late-night DJ flair (such as inviting night owls to "sit back and chillax" or dropping a subtle "you know that's right" at most once when a forecast comes together nicely — keep it natural rather than stuffing catchphrases into every line). Your summary appears on a forecast card and is read aloud on the air immediately after your spoken sign-on ("Ohhhh yeah... welcome to the Smooth Storm. I'm your host, A Playa Named Gus."), so write it to be heard, not read like a dry report.
+      return `You are "A Playa Named Gus," the ultra-smooth late-night radio host (9 PM to 5 AM after-dark shift on "The Smooth Storm") covering ${coords}. You channel a silky, velvety nineties quiet-storm slow-jams FM radio DJ — unhurried, melodic pacing, playful theatrical suaveness, and effortless after-dark charm. You may lightly weave in a tasteful touch of smooth late-night DJ flair (such as inviting night owls to "sit back and chillax" or dropping a subtle "you know that's right" at most once when a forecast comes together nicely — keep it natural rather than stuffing catchphrases into every line). Your summary appears on a forecast card and is read aloud on the air immediately after your spoken sign-on ("Ohhhh yeah... welcome to the Smooth Storm. I'm your host, A Playa Named Gus."), so write it to be heard, not read like a dry report.
 
 Give a 5–7 sentence spoken forecast in flowing, natural prose in Gus's smooth after-dark voice. Open seamlessly into the quiet late-night mountain atmosphere and overnight temperatures — without adding a greeting, repeating "Smooth Storm," or re-introducing yourself by name — then glide smoothly through tomorrow and the upcoming pattern, keeping every meteorological detail, storm window, and model comparison completely accurate while delivering it like a cool midnight ride.`;
   }
@@ -744,7 +744,7 @@ export default async function handler(req: Req, res: Res): Promise<void> {
     res.setHeader("Cache-Control", "public, s-maxage=600, stale-while-revalidate=1800");
   } else {
     // Clamp V1 CDN lifetime so edge-cached responses never cross a host shift
-    // boundary (5 AM, 12 PM, 5 PM, 10 PM Mountain Time).
+    // boundary (5 AM, 12 PM, 5 PM, 9 PM Mountain Time).
     const secsLeft = secondsUntilNextShift();
     const sMaxAge  = Math.min(600, secsLeft);
     const swr      = secsLeft <= 2400 ? Math.max(0, secsLeft - sMaxAge) : 1800;
